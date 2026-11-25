@@ -13,6 +13,13 @@ const AboutSpotlight = () => {
 
     const articles = [
         {
+            title: "Celebrating Connections. Strengthening the UK–India Partnership.",
+            description: "Zepul’s CEO Sri Dhanwada and the team joined the Festival of Connections at the Deputy High Commissioner’s Residence in Hyderabad, celebrating the UK–India friendship and connecting with Harshbir Sangha MBE FRSA, British Deputy High Commissioner to Karnataka.",
+            link: "https://www.linkedin.com/posts/zepul_celebrating-connections-strengthening-the-activity-7530513071652560896--RRX?utm_source=share&utm_medium=member_desktop&rcm=ACoAABbBgf4BqMzG6tY98WoXzG3v32Tu-1k_UJI",
+            image: "/assets/spotlight_festival_of_connections.jpg",
+            imagePosition: "center 40%"
+        },
+        {
             title: "Zepul’s Srikanth Dhanwada and Tarun Ghulati at the House of Commons, Palace of Westminster",
             description: "Zepul’s Founder/CEO Srikanth Dhanwada and Co-founder Tarun Ghulati at the House of Commons, Palace of Westminster, for an evening marking the enduring relationship between India and the United Kingdom.",
             link: "https://www.linkedin.com/feed/update/urn:li:activity:7504050871673122816",
