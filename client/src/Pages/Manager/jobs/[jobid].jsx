@@ -393,7 +393,9 @@ const ManagerJobDetailPage = () => {
                 <span style={{ color: t.muted }}>
                   {notEnoughCredits
                     ? `Not enough sourcing credits to start automatically (${estimate.creditsRemaining ?? 0} left).`
-                    : `No changes? Zeus starts sourcing from ZepDB automatically${estimate?.maxCredits ? `, using up to ${estimate.maxCredits} credits` : ''}.`}
+                    : `No changes? Zeus starts sourcing from ZepDB automatically${estimate?.typicalCredits
+                        ? `, usually using about ${estimate.typicalCredits} credits (max ${estimate.maxCredits})`
+                        : estimate?.maxCredits ? `, using up to ${estimate.maxCredits} credits` : ''}.`}
                 </span>
               </span>
               {!notEnoughCredits && (

@@ -17,6 +17,50 @@ const runWithConcurrency = async (items, worker, limit) => {
   await Promise.all(lanes);
 };
 
+// What the sourcing run is doing, as reported by the server's progress lines.
+const STAGE_LABELS = {
+  searching: 'Searching for matching profiles',
+  searched: 'Ranking profiles against the job',
+  checking: 'Checking profiles',
+  scoring: 'Scoring profiles against the job',
+  emails: 'Finding contact emails',
+};
+
+// Reads a sourcing response: newline-delimited JSON (progress lines, then a
+// result or error line) when streamed, plain JSON otherwise.
+const readSourcing = async (res, onProgress) => {
+  const type = res.headers.get('content-type') || '';
+  if (!type.includes('ndjson') || !res.body) {
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'ZepDB search failed');
+    return data;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result = null;
+  const handle = (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.type === 'progress') onProgress(msg);
+    else if (msg.type === 'result') result = msg;
+    else if (msg.type === 'error') throw new Error(msg.message || 'ZepDB search failed');
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let i;
+    while ((i = buffer.indexOf('\n')) >= 0) {
+      handle(buffer.slice(0, i));
+      buffer = buffer.slice(i + 1);
+    }
+  }
+  handle(buffer);
+  if (!result) throw new Error('The search was interrupted. Profiles already paid for are saved, so trying again reuses them for free.');
+  return result;
+};
+
 const statusStyles = {
   pending: { label: 'Queued', className: 'bg-gray-100 text-gray-500' },
   submitting: { label: 'Submitting', className: 'bg-blue-50 text-blue-600' },
@@ -41,6 +85,9 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
   const [statuses, setStatuses] = useState({});    // { candidateId: pending|submitting|submitted|existing|error }
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [errorMessage, setErrorMessage] = useState('');
+  const [live, setLive] = useState(null);          // latest sourcing progress line
+  const [summary, setSummary] = useState(null);    // sourcing result summary
+  const [creditsUsed, setCreditsUsed] = useState(null);
   const searchedRef = useRef(false);
   const doneCountRef = useRef(0);
 
@@ -60,15 +107,22 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
     setStatuses({});
     setErrorMessage('');
     setProgress({ done: 0, total: 0 });
+    setLive(null);
+    setSummary(null);
+    setCreditsUsed(null);
     doneCountRef.current = 0;
 
     try {
+      // Sourcing streams its progress so the modal can show how many
+      // candidates have been found so far.
+      const query = sourcing ? `?stream=1${autoStart ? '&auto=1' : ''}` : '';
       const res = await fetch(
-        `${import.meta.env.VITE_BACKEND_URL}${apiBase}/${sourcing ? 'sourcing/search' : 'match-job'}/${jobId}${autoStart ? '?auto=1' : ''}`,
+        `${import.meta.env.VITE_BACKEND_URL}${apiBase}/${sourcing ? 'sourcing/search' : 'match-job'}/${jobId}${query}`,
         { method: 'POST', headers: authHeaders() }
       );
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'ZepDB search failed');
+      const data = await readSourcing(res, setLive);
+      if (data.data.summary) setSummary(data.data.summary);
+      if (typeof data.data.creditsUsed === 'number') setCreditsUsed(data.data.creditsUsed);
 
       const found = data.data.candidates || [];
       if (!found.length) {
@@ -210,9 +264,19 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                     <Database size={22} className="text-blue-600" />
                   </div>
                   <div className="text-sm text-gray-700 max-w-sm">
-                    This search will use up to{' '}
-                    <span className="font-bold text-gray-900">{estimate.maxCredits} credits</span>
-                    {' '}to find the {estimate.candidateLimit} best-matching candidates for this job.
+                    {estimate.typicalCredits ? (
+                      <>
+                        This search usually uses about{' '}
+                        <span className="font-bold text-gray-900">{estimate.typicalCredits} credits</span>
+                        {' '}(never more than {estimate.maxCredits}) to find the {estimate.candidateLimit} best-matching candidates for this job.
+                      </>
+                    ) : (
+                      <>
+                        This search will use up to{' '}
+                        <span className="font-bold text-gray-900">{estimate.maxCredits} credits</span>
+                        {' '}to find the {estimate.candidateLimit} best-matching candidates for this job.
+                      </>
+                    )}
                   </div>
                   <div className="text-xs text-gray-500">
                     {estimate.creditsRemaining !== null ? `${estimate.creditsRemaining} credits available` : 'Credit balance unavailable'}
@@ -228,7 +292,7 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
             </div>
           )}
 
-          {phase === 'searching' && (
+          {phase === 'searching' && !(sourcing && live) && (
             <div className="flex flex-col items-center justify-center gap-3 py-12">
               <Loader2 className="w-10 h-10 text-blue-600 animate-spin" />
               <div className="text-sm font-medium text-gray-700">Searching ZepDB...</div>
@@ -236,11 +300,35 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
             </div>
           )}
 
+          {phase === 'searching' && sourcing && live && (
+            <div className="flex flex-col items-center justify-center gap-4 py-10">
+              <Loader2 className="w-10 h-10 text-blue-600 animate-spin" />
+              <div className="text-center">
+                <div className="text-2xl font-bold text-gray-900">
+                  {live.found} <span className="text-base font-medium text-gray-400">of {live.target}</span>
+                </div>
+                <div className="text-sm text-gray-600">candidates found</div>
+              </div>
+              <div className="w-full max-w-sm bg-gray-200 rounded-full h-2">
+                <div
+                  className="bg-blue-600 h-2 rounded-full transition-all duration-500"
+                  style={{ width: `${Math.round((live.found / Math.max(1, live.target)) * 100)}%` }}
+                />
+              </div>
+              <div className="text-xs text-gray-500 text-center">
+                {STAGE_LABELS[live.stage] || 'Working'}…
+                <div className="mt-1 text-gray-400">
+                  {live.checked} profile{live.checked === 1 ? '' : 's'} checked · {live.qualified} cleared the bar · {live.creditsUsed} credits used
+                </div>
+              </div>
+            </div>
+          )}
+
           {phase === 'empty' && (
             <div className="flex flex-col items-center justify-center gap-3 py-12">
               <div className="text-4xl text-gray-300">🔍</div>
               <div className="text-sm text-gray-600">
-                {sourcing ? 'No candidates cleared the quality bar (CV score above 70 with a strong skill match).' : 'No matching candidates found in ZepDB.'}
+                {sourcing ? 'No matching profiles were found for this job. Try broadening its title, skills or location.' : 'No matching candidates found in ZepDB.'}
               </div>
               <button onClick={retry} className="text-blue-600 text-sm underline cursor-pointer">Try again</button>
             </div>
@@ -291,10 +379,29 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                 </div>
               )}
 
+              {sourcing && summary && (summary.below > 0 || summary.stoppedEarly || summary.outOfCredits || summary.scoringFailed > 0) && (
+                <div className="bg-amber-50 border border-amber-100 rounded-lg px-4 py-3 text-xs text-amber-800 space-y-1">
+                  {summary.below > 0 && (
+                    <div>
+                      <span className="font-semibold">{summary.strong} cleared the quality bar</span> (CV score above 70 with a strong skill match).
+                      {' '}The other {summary.below} are the best of the rest, shown with their real score.
+                    </div>
+                  )}
+                  {summary.stoppedEarly && (
+                    <div>Stopped early: very few profiles matched this job, so no more credits were spent. Broadening the job's skills or experience may find more.</div>
+                  )}
+                  {summary.outOfCredits && <div>Sourcing credits ran out during the search.</div>}
+                  {summary.scoringFailed > 0 && (
+                    <div>{summary.scoringFailed} profile{summary.scoringFailed === 1 ? '' : 's'} couldn't be scored and {summary.scoringFailed === 1 ? 'is' : 'are'} ranked by profile match instead.</div>
+                  )}
+                </div>
+              )}
+
               <div className="flex items-center justify-between gap-3">
                 <div className="text-xs text-gray-500 font-medium">
                   {candidates.length} candidate{candidates.length === 1 ? '' : 's'} matched in ZepDB
                   {alreadyInList > 0 ? ` · ${alreadyInList} already in this job` : ''}
+                  {sourcing && creditsUsed !== null ? ` · ${creditsUsed} credits used` : ''}
                 </div>
               </div>
 
@@ -319,6 +426,14 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                           }`}
                         >
                           {c.relevance}% match
+                        </span>
+                      )}
+                      {c.fit === 'below' && (
+                        <span
+                          title="Didn't clear the quality bar (CV score above 70 with a strong skill match), but is among the best profiles found"
+                          className="text-xs font-semibold px-2 py-1 rounded-full flex-shrink-0 bg-amber-50 text-amber-700"
+                        >
+                          Below bar
                         </span>
                       )}
                       {status === 'submitting' ? (

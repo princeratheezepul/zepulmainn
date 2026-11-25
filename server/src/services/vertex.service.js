@@ -12,11 +12,15 @@
 
 const BASE_URL = "https://api.data-vertex.com/v1";
 
-// Candidates handed back per search.
-export const VERTEX_SOURCE_LIMIT = Number(process.env.VERTEX_SOURCE_LIMIT) || 2;
-// Profiles looked up (1 credit each) to pick those candidates from: the limit
-// plus a couple of spares in case some look worse once their full profile is in.
-export const VERTEX_LOOKUP_BUDGET = Number(process.env.VERTEX_LOOKUP_BUDGET) || VERTEX_SOURCE_LIMIT + 2;
+// Candidates handed back per search. Every one has an email: candidates whose
+// email can't be found are never handed back.
+export const VERTEX_SOURCE_LIMIT = Number(process.env.VERTEX_SOURCE_LIMIT) || 25;
+// Largest batch of profiles looked up (1 credit each) at once while picking those
+// candidates. Later batches shrink to what's still needed, judged by how many
+// lookups have turned into candidates so far.
+export const VERTEX_LOOKUP_BUDGET = Number(process.env.VERTEX_LOOKUP_BUDGET) || 30;
+// Smallest batch, so a run near its target doesn't crawl one profile at a time.
+export const VERTEX_LOOKUP_MIN_BATCH = 5;
 // Search page size: a page costs the same however many profiles it holds.
 const SEARCH_PAGE_SIZE = 100;
 // Minimum local relevance (0-100) a candidate needs against the JD to be preferred.
@@ -26,18 +30,26 @@ export const VERTEX_MIN_RELEVANCE = Number(process.env.VERTEX_MIN_RELEVANCE) || 
 // skills with real evidence (AI skill score 50+).
 export const VERTEX_MIN_SCORE = Number(process.env.VERTEX_MIN_SCORE) || 70;
 export const VERTEX_MIN_SKILL_MATCH = Number(process.env.VERTEX_MIN_SKILL_MATCH) || 0.7;
-// When a batch of lookups doesn't yield enough candidates over the bar, look up
-// the next best batch from the same search page (no new search charge), up to this many batches.
-export const VERTEX_LOOKUP_ROUNDS = Number(process.env.VERTEX_LOOKUP_ROUNDS) || 2;
+// When a batch of lookups doesn't yield enough candidates (qualified and with an
+// email), look up the next batch, widening the search when a page runs out. A run
+// looks up at most VERTEX_LOOKUP_BUDGET * VERTEX_LOOKUP_ROUNDS profiles in all.
+export const VERTEX_LOOKUP_ROUNDS = Number(process.env.VERTEX_LOOKUP_ROUNDS) || 8;
+// ...and no more than this many per candidate wanted, so a smaller target
+// also spends less when few profiles qualify.
+export const VERTEX_LOOKUPS_PER_CANDIDATE = Number(process.env.VERTEX_LOOKUPS_PER_CANDIDATE) || 5;
+export const lookupCap = () =>
+    Math.min(VERTEX_LOOKUP_BUDGET * VERTEX_LOOKUP_ROUNDS, VERTEX_SOURCE_LIMIT * VERTEX_LOOKUPS_PER_CANDIDATE);
+// Searches at most this many filter tiers (strictest first).
+export const VERTEX_MAX_SEARCHES = 4;
 // JD search costs 2 credits instead of 1 when it returns results.
 export const SEARCH_CREDITS = 2;
 export const LOOKUP_CREDITS = 1;
 // Personal email reveal: 3 credits, charged only when an email is found. Done
-// only for the candidates handed back, not for every profile looked up.
+// only for qualified candidates, and only as many as are still needed.
 export const EMAIL_CREDITS = 3;
 
 export const maxSourcingCredits = () =>
-    SEARCH_CREDITS + VERTEX_LOOKUP_BUDGET * VERTEX_LOOKUP_ROUNDS * LOOKUP_CREDITS + VERTEX_SOURCE_LIMIT * EMAIL_CREDITS;
+    SEARCH_CREDITS * VERTEX_MAX_SEARCHES + lookupCap() * LOOKUP_CREDITS + VERTEX_SOURCE_LIMIT * EMAIL_CREDITS;
 
 const call = async (path, { method = "GET", body } = {}) => {
     const apiKey = process.env.VERTEX_API_KEY || process.env.DATAVERTEX_API_KEY;
@@ -97,10 +109,13 @@ export const lookupEmail = async (linkedinUrl) => {
         body: { linkedin_url: linkedinUrl, reveal_personal_email: true },
     });
     const contact = data.data?.contacts?.[0];
-    return {
-        email: contact?.success ? contactFromProfile(contact.profile).email : "",
-        creditsUsed: data.credits?.used || 0,
-    };
+    const email = contact?.success ? contactFromProfile(contact.profile).email : "";
+    const creditsUsed = data.credits?.used || 0;
+    // Billed means DataVertex found one; if we can't read it, its shape changed.
+    if (creditsUsed && !email) {
+        console.warn("Sourcing email billed but not parsed; profile fields:", Object.keys(contact?.profile || {}).join(", "));
+    }
+    return { email, creditsUsed };
 };
 
 /**
@@ -317,7 +332,7 @@ const hasTerm = (haystack, term) => {
  */
 export const relevanceScore = (c, job) => {
     const nice = (job.intake?.niceToHaveSkills || []).map(norm);
-    const must = effectiveSkills(job).map(norm).filter((s) => s && !nice.includes(s));
+    const must = mustSkills(job);
     const hay = norm([c.title, ...(c.skills || []), c.text].join(" "));
     const skillSet = new Set((c.skills || []).map(norm));
 
@@ -326,13 +341,7 @@ export const relevanceScore = (c, job) => {
     const mustRatio = must.length ? sum(must) / must.length : 0.6;
     const niceRatio = nice.length ? sum(nice) / nice.length : 0;
 
-    const jobWords = norm(job.jobtitle).split(" ").filter((w) => w && !STOP.has(w));
-    const candTitle = norm(c.title);
-    let titleRatio = jobWords.length
-        ? jobWords.filter((w) => candTitle.includes(w)).length / jobWords.length
-        : 0.5;
-    // A title naming a required skill ("Node.js Developer" for a backend role) is a fit too.
-    if (must.some((sk) => hasTerm(candTitle, sk))) titleRatio = Math.max(titleRatio, 0.8);
+    const titleRatio = titleFit(c.title, job, must);
 
     const min = Number(job.experience) || 0;
     const max = Number(job.intake?.experienceMax) || min + 6;
@@ -343,6 +352,37 @@ export const relevanceScore = (c, job) => {
     else if (y > max) expRatio = Math.max(0.3, 1 - (y - max) / 10);
 
     return Math.round(Math.min(100, mustRatio * 55 + titleRatio * 25 + expRatio * 20 + niceRatio * 5));
+};
+
+/** How well a candidate's title fits the job title (0-1). */
+const titleFit = (title, job, must) => {
+    const jobWords = norm(job.jobtitle).split(" ").filter((w) => w && !STOP.has(w));
+    const candTitle = norm(title);
+    let ratio = jobWords.length
+        ? jobWords.filter((w) => candTitle.includes(w)).length / jobWords.length
+        : 0.5;
+    // A title naming a required skill ("Node.js Developer" for a backend role) is a fit too.
+    if (must.some((sk) => hasTerm(candTitle, sk))) ratio = Math.max(ratio, 0.8);
+    return ratio;
+};
+
+const mustSkills = (job) => {
+    const nice = (job.intake?.niceToHaveSkills || []).map(norm);
+    return effectiveSkills(job).map(norm).filter((s) => s && !nice.includes(s));
+};
+
+/**
+ * How worth a paid lookup a raw search hit is:
+ *  - "excluded": works at an excluded employer, never looked up;
+ *  - "weak": title shares less than half the job title and names no required
+ *    skill. Looked up only once no other search can bring stronger hits, since
+ *    a fresh search page (2 credits) is cheaper than lookups (1 credit each)
+ *    of profiles that rarely qualify;
+ *  - "strong": everything else.
+ */
+export const hitTier = (hit, job) => {
+    if (companyMatches(hit.current_employer, job.intake?.conditional?.excludedCompanies)) return "excluded";
+    return titleFit(hit.current_title || "", job, mustSkills(job)) >= 0.5 ? "strong" : "weak";
 };
 
 const companyMatches = (employer, list) => {

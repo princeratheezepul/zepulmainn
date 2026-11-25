@@ -3,13 +3,26 @@ import jwt from 'jsonwebtoken';
 
 export const verifyJWT = (req, res, next) => {
     try {
-        const token = req.cookies?.accessToken || req.header("Authorization")?.replace("Bearer ", "");
+        // Prefer the explicit Authorization header (the dashboard's localStorage
+        // token) over the cookie. The `accessToken` cookie is shared by every
+        // role and can be stale, so when a request carries both (fetch with
+        // credentials: 'include'), a dead cookie must not shadow a valid header.
+        const headerToken = req.header("Authorization")?.replace("Bearer ", "").trim();
+        const candidates = [headerToken, req.cookies?.accessToken].filter(Boolean);
 
-        if (!token) {
+        if (!candidates.length) {
             return res.status(401).json({ message: "Unauthorized request: No token provided" });
         }
 
-        const decodedToken = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET);
+        let decodedToken = null;
+        for (const candidate of candidates) {
+            try {
+                decodedToken = jwt.verify(candidate, process.env.ACCESS_TOKEN_SECRET);
+                break;
+            } catch {
+                // try the next token
+            }
+        }
         if (!decodedToken) {
             return res.status(401).json({ message: "Unauthorized request: Invalid token" });
         }
