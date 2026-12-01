@@ -9,7 +9,7 @@ export const expireStaleMeetings = async () => {
 
   const meetings = await Meeting.find({
     status: { $in: ["scheduled", "active"] },
-  }).select("scheduledAt durationMinutes status");
+  }).select("scheduledAt expiresAt durationMinutes status");
 
   let updated = 0;
 
@@ -18,7 +18,13 @@ export const expireStaleMeetings = async () => {
       (meeting.durationMinutes || 40) * 60 * 1000,
       maxDurationMs
     );
-    const expiry = new Date(meeting.scheduledAt).getTime() + durationMs + bufferMs;
+    // Deadline-based invites (with expiresAt) can be taken any time until the
+    // deadline, as the meeting page allows, so only expire them after it
+    // (plus the interview length if one is in progress). Fixed-time invites
+    // close duration + buffer after their scheduled start.
+    const expiry = meeting.expiresAt
+      ? new Date(meeting.expiresAt).getTime() + (meeting.status === "active" ? durationMs + bufferMs : 0)
+      : new Date(meeting.scheduledAt).getTime() + durationMs + bufferMs;
     if (now > expiry) {
       meeting.status = "expired";
       await meeting.save();

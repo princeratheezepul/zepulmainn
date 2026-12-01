@@ -17,6 +17,8 @@ import { screenCvStrength, cutoffRejectionFields } from "../utils/cvStrength.js"
 import { latestInvitesByResume } from "../utils/interviewInvite.js";
 import { sendShortlistEmail } from "../services/email.service.js";
 import CandidateConfirmation from "../models/candidateConfirmation.model.js";
+import { Company } from "../models/company.model.js";
+import { PLACEHOLDER_COMPANY_NAME } from "../utils/managerCompany.js";
 import crypto from "crypto";
 
 // Fire-and-forget: generate the coding assessment for a newly-saved resume, then notify the candidate.
@@ -45,6 +47,19 @@ export const notifyCandidateOfCodingTest = async (resumeId) => {
   } catch (err) {
     console.error(`[codingTestNotify] Failed for resume ${resumeId}:`, err.message);
   }
+};
+
+// The hiring customer's name for candidate-facing messages: the job's company
+// text, or the linked Company record when that is blank or the old placeholder.
+const customerNameForJob = async (job) => {
+  const name = String(job?.company || "").trim();
+  if (name && name !== PLACEHOLDER_COMPANY_NAME) return name;
+  if (job?.companyId && mongoose.isValidObjectId(job.companyId)) {
+    const company = await Company.findById(job.companyId).select("name").lean();
+    const linked = String(company?.name || "").trim();
+    if (linked && linked !== PLACEHOLDER_COMPANY_NAME) return linked;
+  }
+  return "";
 };
 
 // Ask the candidate to confirm they want to proceed with the role. Sent when the
@@ -86,7 +101,7 @@ export const requestRoleConfirmation = async (resume, job) => {
         to: email,
         candidateName: resume.name,
         jobTitle: job.jobtitle,
-        company: job.company,
+        company: await customerNameForJob(job),
         confirmLink,
       })
         .then(() => { delivered = true; })

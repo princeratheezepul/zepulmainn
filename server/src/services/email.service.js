@@ -97,31 +97,49 @@ export const sendMeetingInviteEmail = async ({
   });
 };
 
+const escapeHtml = (v) =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Outreach invite sent when a manager picks a candidate in the job's Outreach
+// step. The customer, role and candidate name come from the job and resume;
+// missing values fall back to neutral wording instead of leaving a gap.
 export const sendShortlistEmail = async ({ to, candidateName, jobTitle, company, confirmLink }) => {
   const transporter = buildMailer();
 
+  const name = String(candidateName || "").trim();
+  const role = String(jobTitle || "").trim();
+  const customer = String(company || "").trim();
+
+  const greeting = name ? `Hi ${escapeHtml(name)},` : "Hi there,";
+  const customerHtml = customer ? `<strong>${escapeHtml(customer)}</strong>` : "our client";
+  const roleHtml = role ? ` for the position of <strong>${escapeHtml(role)}</strong>` : "";
+
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; line-height: 1.7; color: #1f2937;">
-      <h2 style="color: #2563eb;">You have been selected, ${candidateName || 'Candidate'}!</h2>
-      <p>We are pleased to inform you that you have been <strong>selected</strong> for the role of <strong>${jobTitle}</strong>${company ? ` at <strong>${company}</strong>` : ''}.</p>
-      <p>Please click the button below to confirm whether you would like to proceed with this opportunity.</p>
+      <p>${greeting}</p>
+      <p>Greetings from Zepul!</p>
+      <p>We are currently partnering with ${customerHtml} on their hiring requirements${roleHtml}.</p>
+      <p>Having reviewed your professional profile, we believe your experience could be relevant to this opportunity.</p>
+      <p>Would you be open to exploring this role? Simply reply to this email, and we'll take it forward.</p>
       ${confirmLink ? `
-      <div style="text-align: center; margin: 32px 0;">
-        <a href="${confirmLink}" style="background-color: #2563eb; color: #ffffff; padding: 14px 32px; border-radius: 8px; text-decoration: none; font-size: 16px; font-weight: bold; display: inline-block;">
-          View Details &amp; Confirm
+      <p>You can also let us know right away using the button below.</p>
+      <div style="margin: 24px 0;">
+        <a href="${escapeHtml(confirmLink)}" style="background-color: #2563eb; color: #ffffff; padding: 12px 28px; border-radius: 8px; text-decoration: none; font-size: 15px; font-weight: bold; display: inline-block;">
+          View role &amp; respond
         </a>
       </div>
-      <p style="font-size: 13px; color: #6b7280; text-align: center;">This link expires in 24 hours.</p>
-      ` : ''}
-      <p>If you have any questions, feel free to reply to this email.</p>
-      <p style="margin-top: 24px;">Best regards,<br/>The Recruitment Team</p>
+      <p style="font-size: 13px; color: #6b7280;">This link expires in 24 hours.</p>
+      ` : ""}
+      <p style="margin-top: 24px;">Regards,<br/>Zeus<br/><a href="https://www.zepul.com" style="color: #2563eb; text-decoration: none;">www.zepul.com</a></p>
     </div>
   `;
+
+  const subject = ["Opportunity", customer && `at ${customer}`].filter(Boolean).join(" ") + (role ? ` – ${role}` : "");
 
   await transporter.sendMail({
     from: process.env.EMAIL_USER,
     to,
-    subject: `You have been selected – ${jobTitle}${company ? ` at ${company}` : ''}`,
+    subject,
     html,
   });
 };

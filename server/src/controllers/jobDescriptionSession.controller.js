@@ -6,8 +6,8 @@ import OpenAI from "openai";
 import jwt from "jsonwebtoken";
 import { Job } from "../models/job.model.js";
 import { User } from "../models/user.model.js";
-import { Company } from "../models/company.model.js";
 import { extractJobFromTranscript, intakeProblems } from "../utils/jobIntake.js";
+import { findManagerCompany } from "../utils/managerCompany.js";
 
 const openai = process.env.OPENAI_API ? new OpenAI({ apiKey: process.env.OPENAI_API }) : null;
 
@@ -52,14 +52,14 @@ const createJobFromSession = async (session) => {
             if (data.intake?.ctc?.stretch != null && data.intake.ctc.stretch < data.salary.max) data.intake.ctc.stretch = null;
         }
 
-        const manager = await User.findById(session.managerId).select("isEmployerManager isLicensePartner companys");
-        const companyDoc = manager?.companys?.[0] ? await Company.findById(manager.companys[0]) : null;
+        const manager = await User.findById(session.managerId).select("isEmployerManager isLicensePartner");
+        const companyDoc = await findManagerCompany(session.managerId);
         const job = await Job.create({
             ...data,
             isEmployerPrivate: Boolean(manager?.isEmployerManager),
             licensePartnerId: manager?.isLicensePartner ? manager._id : null,
             managerId: session.managerId,
-            company: companyDoc?.name || "Zepul Pro Company",
+            company: companyDoc?.name || "",
             companyId: companyDoc?._id,
             internalNotes: session.meta?.partial
                 ? "Generated via AI voice intake from a partial transcript (call ended early) — please review"

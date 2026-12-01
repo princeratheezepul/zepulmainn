@@ -123,7 +123,9 @@ export default function JobChatAgent({ onComplete, onBack, initialMessage = "" }
 
             // The manager's company is stored in `companys` as an ObjectId reference
             // (or, when populated, an object). Pass the id as companyId so the backend
-            // can resolve and store the real company name on the job.
+            // can resolve and store the real company name on the job. When there is
+            // none here (stale login snapshot, or an admin-assigned company), send no
+            // company and the backend looks up the manager's company itself.
             const companyRef = storedUserInfo?.data?.user?.companys?.[0] || user?.companys?.[0];
             const resolvedCompanyId = typeof companyRef === "object" ? companyRef?._id : companyRef;
             const resolvedCompanyName = typeof companyRef === "object" ? companyRef?.name : undefined;
@@ -150,7 +152,7 @@ export default function JobChatAgent({ onComplete, onBack, initialMessage = "" }
                 openpositions: Number(jobData.openpositions) || 1,
                 managerId: resolvedManagerId,
                 companyId: resolvedCompanyId || undefined,
-                company: resolvedCompanyName || "Zepul Pro Company",
+                company: resolvedCompanyName || undefined,
                 priority: [],
                 internalNotes: "Generated via AI Job Assistant",
                 resumeAnalysisPoints: [],

@@ -15,6 +15,7 @@ import mongoose from 'mongoose';
 import { generateResetToken, isResetTokenValid } from '../utils/resetTokenHelper.js';
 import crypto from 'crypto';
 import { canManageLicensePartners, findCrossPartnerRecruiters, managerSharesPool, CROSS_PARTNER_MESSAGE } from '../utils/licensePartner.js';
+import { findManagerCompany, PLACEHOLDER_COMPANY_NAME } from '../utils/managerCompany.js';
 
 const EMAIL_CHANGE_JWT_SECRET = process.env.ACCESS_TOKEN_SECRET || process.env.JWT_SECRET;
 if (!EMAIL_CHANGE_JWT_SECRET) {
@@ -527,14 +528,23 @@ export const createJobm = async (req, res) => {
         // company by ObjectId (sent as companyId, or jammed into the company
         // field), so look up the Company document and store its real name. The
         // manual job form sends a plain company name string, which is kept as-is.
-        let companyName = company;
+        let companyName = company === PLACEHOLDER_COMPANY_NAME ? "" : company;
         let resolvedCompanyId = companyId;
-        const companyRef = companyId || (mongoose.Types.ObjectId.isValid(company) ? company : null);
+        const companyRef = companyId || (mongoose.Types.ObjectId.isValid(companyName) ? companyName : null);
         if (companyRef) {
             const companyDoc = await Company.findById(companyRef);
             if (companyDoc) {
                 companyName = companyDoc.name;
                 resolvedCompanyId = companyDoc._id;
+            }
+        }
+        // No company given (or the client could not find it): use the
+        // manager's own company rather than leaving it blank or guessing.
+        if (!resolvedCompanyId && !String(companyName || "").trim()) {
+            const managerCompany = await findManagerCompany(managerId);
+            if (managerCompany) {
+                companyName = managerCompany.name;
+                resolvedCompanyId = managerCompany._id;
             }
         }
 
