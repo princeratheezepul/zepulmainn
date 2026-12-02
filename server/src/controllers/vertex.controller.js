@@ -1,23 +1,31 @@
 import ResumeData from "../models/resumeData.model.js";
 import Resume from "../models/resume.model.js";
 import { Job } from "../models/job.model.js";
+import VertexContactMiss from "../models/vertexContactMiss.model.js";
 import { zepDBAnalysisFor } from "./zepdb.controller.js";
 import {
     VERTEX_SOURCE_LIMIT,
-    VERTEX_MIN_RELEVANCE,
     VERTEX_MIN_SCORE,
     VERTEX_MIN_SKILL_MATCH,
-    lookupCap,
     VERTEX_LOOKUP_BUDGET,
     VERTEX_LOOKUP_MIN_BATCH,
+    VERTEX_RUN_CREDIT_BUDGET,
+    VERTEX_MAX_PAGES,
     VERTEX_MAX_SEARCHES,
+    SEARCH_PAGE_SIZE,
     SEARCH_CREDITS,
+    PAGE_CREDITS,
     LOOKUP_CREDITS,
+    EMAIL_CREDITS,
+    PHONE_CREDITS,
+    CANDIDATE_MAX_CREDITS,
     maxSourcingCredits,
     getCreditsRemaining,
     searchProfiles,
+    searchNextPage,
+    identifierFor,
     lookupProfile,
-    lookupEmail,
+    lookupContacts,
     profileToResumeData,
     searchTiersForJob,
     jdTextForJob,
@@ -42,18 +50,20 @@ const toCandidate = (doc, existing, relevance) => ({
     experienceYears: doc.experienceYears || 0,
     skills: doc.skills?.points || [],
     email: doc.emailId || "",
+    phone: doc.phone ? `+${doc.countryCode || "91"} ${doc.phone}` : "",
     existing,
     relevance,
 });
 
 // What a search usually costs: the median spend of the most recent runs that
-// spent anything, rounded up to the nearest 10. Null until there's enough history.
+// spent anything, rounded up to the nearest 10. Only contact-first runs count,
+// since they pay for contact details as they go. Null until there's enough history.
 const TYPICAL_RUNS = 20;
 const typicalSourcingCredits = async () => {
     const runs = await Job.aggregate([
-        { $match: { "sourcingRuns.creditsUsed": { $gt: 0 } } },
+        { $match: { "sourcingRuns.contactFirst": true } },
         { $unwind: "$sourcingRuns" },
-        { $match: { "sourcingRuns.creditsUsed": { $gt: 0 } } },
+        { $match: { "sourcingRuns.contactFirst": true, "sourcingRuns.creditsUsed": { $gt: 0 } } },
         { $sort: { "sourcingRuns.at": -1 } },
         { $limit: TYPICAL_RUNS },
         { $project: { _id: 0, credits: "$sourcingRuns.creditsUsed" } },
@@ -86,7 +96,10 @@ export const getSourcingEstimate = async (req, res) => {
             maxCredits,
             typicalCredits,
             searchCredits: SEARCH_CREDITS,
+            pageCredits: PAGE_CREDITS,
             perProfileCredits: LOOKUP_CREDITS,
+            emailCredits: EMAIL_CREDITS,
+            phoneCredits: PHONE_CREDITS,
             candidateLimit: VERTEX_SOURCE_LIMIT,
             creditsRemaining,
             enoughCredits: creditsRemaining === null ? true : creditsRemaining >= maxCredits,
@@ -110,10 +123,12 @@ const describeSearch = (criteria, job) => {
 // its rate limit, and a candidate that couldn't be scored must not pass for a
 // weak one, so scoring runs a few at a time and retries once.
 const SCORE_CONCURRENCY = 5;
-// Once this many looked-up profiles have been scored and fewer than
-// VERTEX_MIN_YIELD of them cleared the bar, stop paying for more lookups:
-// more of the same search rarely does better.
-const FAIL_FAST_LOOKUPS = 60;
+// DataVertex looks up one person per request and suggests about 10 at a time.
+const LOOKUP_CONCURRENCY = 10;
+// Once the list can be filled with candidates who have contact details, and
+// this many of them have been scored with fewer than VERTEX_MIN_YIELD clearing
+// the bar, stop spending: more of the same search rarely does better.
+const FAIL_FAST_SCORED = 40;
 const VERTEX_MIN_YIELD = 0.05;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -129,6 +144,19 @@ const mapLimit = async (items, limit, fn) => {
         }
     }));
     return out;
+};
+
+const hasContact = (doc) => Boolean(doc.emailId || doc.phone);
+const contactKey = (hit) => hit.linkedin_url || (hit.id != null ? `id:${hit.id}` : null);
+const contactUpdate = ({ email, phone }) => ({
+    ...(email ? { emailId: email } : {}),
+    ...(phone ? { phone: phone.phone, countryCode: phone.countryCode || "91" } : {}),
+});
+// Remembered so later runs skip the profile instead of asking DataVertex again.
+const rememberNoContact = (key) => {
+    if (!key) return;
+    VertexContactMiss.updateOne({ key }, { $set: { checkedAt: new Date() } }, { upsert: true })
+        .catch((e) => console.error("Sourcing no-contact mark not saved:", e.message));
 };
 
 export const sourceCandidatesForJob = async (req, res) => {
@@ -167,38 +195,47 @@ export const sourceCandidatesForJob = async (req, res) => {
         }
 
         const jd = jdTextForJob(job);
+        const target = VERTEX_SOURCE_LIMIT;
+        const budget = VERTEX_RUN_CREDIT_BUDGET;
         let creditsUsed = 0;
         let usedCriteria = null;
         let tierIndex = -1;
-        let searched = 0; // profiles returned across all searches
-        let lookups = 0; // paid lookups so far
-        let lookupScored = 0; // of those, how many were scored
-        let lookupQualified = 0; // ... and cleared the bar
-        let lookupHits = 0; // ... and have an email (ready to hand back)
+        let paging = null; // the current tier's later pages: { continuation, nextStart, total }
+        let pages = 0; // search pages that returned profiles
+        let searched = 0; // profiles returned across all pages
+        let examined = 0; // profiles whose contact details were checked or already known
+        let contactChecks = 0; // contact lookups made
+        let noContact = 0; // profiles skipped for having neither an email nor a phone
         let scoreFailures = 0;
         let outOfCredits = false;
+        let budgetReached = false;
         let stoppedEarly = false;
         const tiers = searchTiersForJob(job).slice(0, VERTEX_MAX_SEARCHES);
         const seenUrls = new Set();
         const seenIds = new Set();
-        const pool = [];
-        const queue = []; // hits worth a lookup
-        const weakQueue = []; // poor title fit: looked up only once no search is left
+        const pool = []; // candidates with an email or phone, scored against the job
+        const stored = []; // profiles sourced before with no contact on file
+        const queue = []; // new search hits with a good title fit, best first
+        const weakQueue = []; // poor title fit: checked only once no search is left
 
-        const rank = (c) => (c.score >= VERTEX_MIN_RELEVANCE ? 1000 : 0) + c.score + (c.open ? 10 : 0);
         // Unscored candidates (scoring failed) fall back to local relevance.
         const order = (c) => (c.ats ?? c.score * 0.8) + c.skillMatch * 10 + (c.open ? 2 : 0);
-        const ready = () => pool.filter((c) => c.qualified && c.doc.emailId);
+        const strongOnes = () => pool.filter((c) => c.qualified);
+        const spendable = () => budget - creditsUsed;
+        const candidate = (doc, open = false) => ({ doc, score: relevanceScore(scorable(doc), job), open });
+        const byPre = (x, y) => y.pre - x.pre;
 
         const progress = (stage) => {
             if (!streaming) return;
             send({
                 type: "progress",
                 stage,
-                target: VERTEX_SOURCE_LIMIT,
-                found: Math.min(ready().length, VERTEX_SOURCE_LIMIT),
-                qualified: pool.filter((c) => c.qualified).length,
-                checked: pool.length,
+                target,
+                found: Math.min(strongOnes().length, target),
+                qualified: strongOnes().length,
+                withContact: pool.length,
+                checked: examined,
+                noContact,
                 scanned: searched,
                 creditsUsed,
             });
@@ -232,56 +269,95 @@ export const sourceCandidatesForJob = async (req, res) => {
         };
         const assessAll = (list) => mapLimit(list, SCORE_CONCURRENCY, assess);
 
-        // Profiles sourced before are already stored, so they cost nothing to
-        // reuse; ones already submitted to this job don't take a slot again.
+        // Profiles sourced before are already stored: those with contact details
+        // are reused and scored free; those without get a contact lookup (but no
+        // profile lookup) before they're scored. Ones already submitted to this
+        // job don't take a slot again, and profiles recently found to have no
+        // contact details are skipped without asking again.
         const addProfiles = async (profiles) => {
             const urls = profiles.map((p) => p.linkedin_url).filter(Boolean);
-            const stored = urls.length ? await ResumeData.find({ linkedinUrl: { $in: urls }, licensePartnerId }) : [];
-            const submitted = stored.length
-                ? await Resume.find({ jobId: job._id, resumeDataId: { $in: stored.map((d) => d._id) } }).select("resumeDataId").lean()
+            const docs = urls.length ? await ResumeData.find({ linkedinUrl: { $in: urls }, licensePartnerId }) : [];
+            const submitted = docs.length
+                ? await Resume.find({ jobId: job._id, resumeDataId: { $in: docs.map((d) => d._id) } }).select("resumeDataId").lean()
                 : [];
             const submittedIds = new Set(submitted.map((r) => String(r.resumeDataId)));
-            const storedUrls = new Set(stored.map((d) => d.linkedinUrl));
-            const reusable = stored
-                .filter((doc) => !submittedIds.has(String(doc._id)) && !seenIds.has(String(doc._id)))
-                .map((doc) => ({ doc, score: relevanceScore(scorable(doc), job), open: false }));
-            reusable.forEach((c) => seenIds.add(String(c.doc._id)));
-            reusable.sort((a, b) => rank(b) - rank(a));
-            pool.push(...reusable);
-            await assessAll(reusable);
+            const storedUrls = new Set(docs.map((d) => d.linkedinUrl));
+            const keys = profiles.map(contactKey).filter(Boolean);
+            const known = keys.length ? await VertexContactMiss.find({ key: { $in: keys } }).select("key").lean() : [];
+            const noContactKeys = new Set(known.map((m) => m.key));
 
-            // Lookups cost a credit each, so rank the rest of the page by title,
-            // employer and location and look up the best first. Hits at excluded
-            // employers are never paid for.
+            const reusable = [];
+            for (const doc of docs) {
+                const id = String(doc._id);
+                if (submittedIds.has(id) || seenIds.has(id)) continue;
+                seenIds.add(id);
+                if (hasContact(doc)) {
+                    examined++;
+                    reusable.push(candidate(doc));
+                } else if (noContactKeys.has(doc.linkedinUrl)) {
+                    examined++;
+                    noContact++;
+                } else {
+                    stored.push({ doc, pre: relevanceScore(scorable(doc), job) });
+                }
+            }
+
+            // Rank the rest of the page by title, employer and location so the
+            // best are checked first. Hits at excluded employers are never paid for.
             for (const hit of profiles) {
                 if (hit.linkedin_url && storedUrls.has(hit.linkedin_url)) continue;
+                if (noContactKeys.has(contactKey(hit))) {
+                    examined++;
+                    noContact++;
+                    continue;
+                }
                 const tier = hitTier(hit, job);
                 if (tier === "excluded") continue;
                 (tier === "strong" ? queue : weakQueue).push({ hit, pre: hitScore(hit, job) });
             }
-            queue.sort((x, y) => y.pre - x.pre);
-            weakQueue.sort((x, y) => y.pre - x.pre);
+            stored.sort(byPre);
+            queue.sort(byPre);
+            weakQueue.sort(byPre);
+
+            pool.push(...reusable);
+            await assessAll(reusable);
         };
 
-        // Strictest filters first; each looser tier is only searched when the
-        // previous page runs out before enough candidates are found. An empty
-        // search is not charged.
+        // More profiles: the next 100 of the current search (1 credit) while it
+        // has more, otherwise the next, looser filter tier (a JD search, 2
+        // credits). A search that returns nothing isn't charged.
         const nextSearch = async () => {
-            while (tierIndex + 1 < tiers.length && !aborted) {
-                tierIndex++;
-                const criteria = tiers[tierIndex];
+            while (!aborted && !outOfCredits && pages < VERTEX_MAX_PAGES) {
+                const more = Boolean(paging) && paging.nextStart <= paging.total;
+                if (!more && tierIndex + 1 >= tiers.length) return false;
+                if (spendable() < (more ? PAGE_CREDITS : SEARCH_CREDITS)) {
+                    budgetReached = true;
+                    return false;
+                }
                 let result;
                 try {
-                    result = await searchProfiles(criteria, jd);
+                    if (more) {
+                        result = await searchNextPage(paging.continuation, paging.nextStart);
+                        paging.nextStart += SEARCH_PAGE_SIZE;
+                    } else {
+                        tierIndex++;
+                        result = await searchProfiles(tiers[tierIndex], jd);
+                        paging = { continuation: result.continuation, nextStart: 1 + SEARCH_PAGE_SIZE, total: result.total };
+                    }
                 } catch (e) {
                     // Out of credits mid-run: keep what's been paid for.
-                    if (isCreditError(e) && pool.length) {
+                    if (isCreditError(e) && (pool.length || stored.length || queue.length || weakQueue.length)) {
                         outOfCredits = true;
                         return false;
                     }
                     throw e;
                 }
                 creditsUsed += result.creditsUsed;
+                if (!result.profiles.length) {
+                    paging.total = 0; // this search has run out
+                    continue;
+                }
+                pages++;
                 const fresh = result.profiles.filter((p) => {
                     const key = p.linkedin_url || `id:${p.id}`;
                     if (seenUrls.has(key)) return false;
@@ -289,7 +365,7 @@ export const sourceCandidatesForJob = async (req, res) => {
                     return true;
                 });
                 if (!fresh.length) continue;
-                usedCriteria = criteria;
+                usedCriteria = tiers[tierIndex];
                 searched += fresh.length;
                 await addProfiles(fresh);
                 return true;
@@ -297,119 +373,140 @@ export const sourceCandidatesForJob = async (req, res) => {
             return false;
         };
 
-        // Reveal the email of the best qualified candidates that don't have one
-        // yet (3 credits each, only when found), no more than are still needed,
-        // and save it so it's never paid for twice.
-        const revealEmails = async () => {
-            while (!aborted && !outOfCredits) {
-                const need = VERTEX_SOURCE_LIMIT - ready().length;
-                if (need <= 0) return;
-                const pending = pool
-                    .filter((c) => c.qualified && !c.doc.emailId && !c.emailTried && c.doc.linkedinUrl)
-                    .sort((a, b) => order(b) - order(a))
-                    .slice(0, need);
-                if (!pending.length) return;
-                await Promise.all(pending.map(async (c) => {
-                    c.emailTried = true;
-                    try {
-                        const { email, creditsUsed: used } = await lookupEmail(c.doc.linkedinUrl);
-                        creditsUsed += used;
-                        if (email) {
-                            c.doc.emailId = email;
-                            await ResumeData.updateOne({ _id: c.doc._id }, { $set: { emailId: email } });
-                        }
-                    } catch (e) {
-                        if (isCreditError(e)) outOfCredits = true;
-                        else console.error("Sourcing email lookup failed:", e.message);
-                    }
-                }));
-                progress("emails");
+        // Contact details come first: one lookup reveals the email and the phone,
+        // each charged only when found. A profile with neither is skipped (and
+        // remembered); one with either gets its full profile (1 credit) and is
+        // then scored.
+        const checkHit = async ({ hit }) => {
+            if (aborted || outOfCredits) return null;
+            let contact;
+            try {
+                contact = await lookupContacts(identifierFor(hit));
+            } catch (e) {
+                if (isCreditError(e)) outOfCredits = true;
+                else console.error("Sourcing contact lookup failed:", e.message);
+                return null;
             }
+            contactChecks++;
+            examined++;
+            creditsUsed += contact.creditsUsed;
+            if (!contact.email && !contact.phone) {
+                noContact++;
+                if (contact.none) rememberNoContact(contactKey(hit));
+                return null;
+            }
+            let profile = null;
+            try {
+                const r = await lookupProfile(hit);
+                creditsUsed += r.creditsUsed;
+                profile = r.profile;
+            } catch (e) {
+                if (isCreditError(e)) outOfCredits = true;
+                else console.error("Sourcing lookup failed:", e.message);
+            }
+            // The contact is paid for either way, so a candidate whose full
+            // profile couldn't be had is kept and scored on what the search returned.
+            const body = { ...profileToResumeData(profile || {}, hit), ...contactUpdate(contact) };
+            if (!body.name) return null;
+            // Saved even if not picked: it's paid for, so a later search reuses it free.
+            const doc = await ResumeData.create({ ...body, licensePartnerId });
+            seenIds.add(String(doc._id));
+            return candidate(doc, profile?.open_to_job_opportunities === true);
+        };
+
+        const checkStored = async ({ doc }) => {
+            if (aborted || outOfCredits) return null;
+            let contact;
+            try {
+                contact = await lookupContacts({ linkedin_url: doc.linkedinUrl });
+            } catch (e) {
+                if (isCreditError(e)) outOfCredits = true;
+                else console.error("Sourcing contact lookup failed:", e.message);
+                return null;
+            }
+            contactChecks++;
+            examined++;
+            creditsUsed += contact.creditsUsed;
+            if (!contact.email && !contact.phone) {
+                noContact++;
+                if (contact.none) rememberNoContact(doc.linkedinUrl);
+                return null;
+            }
+            const update = contactUpdate(contact);
+            await ResumeData.updateOne({ _id: doc._id }, { $set: update });
+            Object.assign(doc, update);
+            return candidate(doc);
+        };
+
+        // The first batch is full size. After that, check about as many profiles
+        // as the yield so far says are needed (plus a margin), so the last batches
+        // don't overshoot, and never more than the remaining budget could pay
+        // for if every one had an email, a phone and a profile.
+        const batchSize = (need) => {
+            let size = VERTEX_LOOKUP_BUDGET;
+            if (contactChecks) {
+                const yieldRate = (strongOnes().length + 1) / (contactChecks + 2);
+                size = Math.max(VERTEX_LOOKUP_MIN_BATCH, Math.min(VERTEX_LOOKUP_BUDGET, Math.ceil((need / yieldRate) * 1.25)));
+            }
+            return Math.min(size, Math.floor(spendable() / CANDIDATE_MAX_CREDITS));
         };
 
         progress("searching");
         await nextSearch();
         progress("searched");
-        await revealEmails();
 
-        // Look up the queue a batch at a time, widening the search when a page
-        // runs out, until enough qualified candidates with an email are found.
-        // Every candidate still has to clear the same quality bar; this only
-        // decides which profiles are worth paying to check.
-        const maxLookups = lookupCap();
-
-        // The first batch is full size. After that, look up only about as many
-        // as the yield so far says are needed (plus a margin), so the last
-        // batches don't overshoot. The yield is smoothed so one bad batch
-        // doesn't blow up the next.
-        const batchSize = (need) => {
-            if (!lookups) return VERTEX_LOOKUP_BUDGET;
-            const yieldRate = (lookupHits + 1) / (lookups + 2);
-            const size = Math.ceil((need / yieldRate) * 1.25);
-            return Math.max(VERTEX_LOOKUP_MIN_BATCH, Math.min(VERTEX_LOOKUP_BUDGET, size));
-        };
-
-        for (let guard = 0; guard < 100 && ready().length < VERTEX_SOURCE_LIMIT && lookups < maxLookups; guard++) {
+        // Check profiles a batch at a time, best first, paging on when the
+        // current list runs out, until enough candidates with contact details
+        // clear the bar or the run's budget is spent. Every candidate still has
+        // to clear the same quality bar; contact details only decide who is
+        // worth scoring.
+        for (let guard = 0; guard < 200; guard++) {
             if (aborted || outOfCredits) break;
-            // Hardly anything qualifies (or scoring is down): stop buying profiles.
-            if (lookups >= FAIL_FAST_LOOKUPS
-                && (lookupScored === 0 || lookupQualified / lookupScored < VERTEX_MIN_YIELD)) {
+            const strongCount = strongOnes().length;
+            if (strongCount >= target) break;
+            const scored = pool.filter((c) => c.scored).length;
+            if (pool.length >= target && pool.length >= FAIL_FAST_SCORED
+                && (scored === 0 || strongCount / scored < VERTEX_MIN_YIELD)) {
                 stoppedEarly = true;
                 break;
             }
-            // Out of strong hits: a fresh page (2 credits) before any weak lookup.
-            if (!queue.length && tierIndex + 1 < tiers.length) {
+            // Stored profiles first (no profile lookup needed), then good title
+            // fits; the next page (1-2 credits) before any poor title fit.
+            let source = stored.length ? stored : queue.length ? queue : null;
+            if (!source) {
                 progress("searching");
-                await nextSearch();
-                await revealEmails();
-                continue;
+                if (await nextSearch()) continue;
+                if (aborted || outOfCredits || budgetReached) break;
+                source = weakQueue.length ? weakQueue : null;
+                if (!source) break;
             }
-            const source = queue.length ? queue : weakQueue;
-            if (!source.length) break;
-            const need = VERTEX_SOURCE_LIMIT - ready().length;
-            const batch = source.splice(0, Math.min(batchSize(need), maxLookups - lookups));
-            lookups += batch.length;
-            progress("checking");
-            const results = await Promise.all(
-                batch.map(({ hit }) => lookupProfile(hit).then((r) => ({ hit, ...r })).catch((e) => {
-                    if (isCreditError(e)) outOfCredits = true;
-                    else console.error("Sourcing lookup failed:", e.message);
-                    return null;
-                }))
-            );
-            const fresh = [];
-            for (const r of results.filter(Boolean)) {
-                creditsUsed += r.creditsUsed;
-                if (!r.profile) continue;
-                const body = profileToResumeData(r.profile, r.hit);
-                if (!body.name) continue;
-                // Saved even if not picked: the lookup is paid for, so a later search reuses it free.
-                const doc = await ResumeData.create({ ...body, licensePartnerId });
-                seenIds.add(String(doc._id));
-                fresh.push({ doc, score: relevanceScore(scorable(doc), job), open: r.profile.open_to_job_opportunities === true });
+            const size = batchSize(target - strongCount);
+            if (size <= 0) {
+                budgetReached = true;
+                break;
             }
-            pool.push(...fresh);
-            progress("scoring");
-            await assessAll(fresh);
-            lookupScored += fresh.filter((c) => c.scored).length;
-            lookupQualified += fresh.filter((c) => c.qualified).length;
-            await revealEmails();
-            lookupHits += fresh.filter((c) => c.qualified && c.doc.emailId).length;
-            progress("checking");
+            const batch = source.splice(0, size);
+            progress("contacts");
+            const found = (await mapLimit(batch, LOOKUP_CONCURRENCY, source === stored ? checkStored : checkHit)).filter(Boolean);
+            if (found.length) {
+                pool.push(...found);
+                progress("scoring");
+                await assessAll(found);
+            }
+            progress("contacts");
         }
 
-        // Candidates that cleared the bar and have an email come first, highest
-        // score first. Profiles already paid for are never thrown away: when
-        // fewer than the target cleared the bar, the best of the rest fill the
-        // list, marked as below the bar with their real score. No email credits
-        // are spent on those.
+        // Candidates that cleared the bar come first, highest score first. Every
+        // candidate in the pool has an email or a phone, so when fewer than the
+        // target cleared the bar, the best of the rest fill the list, marked as
+        // below the bar with their real score.
         const byOrder = (a, b) => order(b) - order(a);
-        const strong = ready().sort(byOrder).slice(0, VERTEX_SOURCE_LIMIT);
+        const strong = strongOnes().sort(byOrder).slice(0, target);
         const strongIds = new Set(strong.map((c) => String(c.doc._id)));
         const below = pool
             .filter((c) => !strongIds.has(String(c.doc._id)))
             .sort(byOrder)
-            .slice(0, VERTEX_SOURCE_LIMIT - strong.length);
+            .slice(0, target - strong.length);
         const picked = [...strong.map((c) => ({ c, fit: "strong" })), ...below.map((c) => ({ c, fit: "below" }))];
 
         // Keep a record of the search for the job's Sourcing & outreach page.
@@ -425,6 +522,9 @@ export const sourceCandidatesForJob = async (req, res) => {
                     strong: strong.length,
                     partial: below.length,
                     creditsUsed,
+                    contactFirst: true,
+                    pages,
+                    noContact,
                 },
             },
         }).catch((e) => console.error("Sourcing run not recorded:", e.message));
@@ -443,9 +543,14 @@ export const sourceCandidatesForJob = async (req, res) => {
                 summary: {
                     strong: strong.length,
                     below: below.length,
-                    checked: pool.length,
+                    checked: examined,
+                    withContact: pool.length,
+                    noContact,
+                    pages,
                     stoppedEarly,
                     outOfCredits,
+                    budgetReached,
+                    budget,
                     scoringFailed: scoreFailures,
                 },
             },

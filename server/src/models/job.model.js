@@ -63,6 +63,11 @@ const JobSchema = new mongoose.Schema(
       strong: { type: Number, default: 0 },       // cleared the bar and were handed back
       partial: { type: Number, default: 0 },      // scored but below the bar; kept in ZepDB
       creditsUsed: { type: Number, default: 0 },
+      // Contact-first runs only score profiles with an email or phone; cost
+      // estimates are based on these runs alone.
+      contactFirst: { type: Boolean, default: false },
+      pages: { type: Number, default: 0 },        // search pages fetched
+      noContact: { type: Number, default: 0 },    // skipped: no email or phone found
     }],
 
     // Zeus job intake brief: the structured fields captured by the AI intake

@@ -22,9 +22,12 @@ const STAGE_LABELS = {
   searching: 'Searching for matching profiles',
   searched: 'Ranking profiles against the job',
   checking: 'Checking profiles',
+  contacts: 'Finding email addresses and phone numbers',
   scoring: 'Scoring profiles against the job',
-  emails: 'Finding contact emails',
 };
+
+// "email & phone", "email" or "phone" for a sourced candidate.
+const contactLabel = (c) => [c.email && 'email', c.phone && 'phone'].filter(Boolean).join(' & ');
 
 // Reads a sourcing response: newline-delimited JSON (progress lines, then a
 // result or error line) when streamed, plain JSON otherwise.
@@ -268,13 +271,13 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                       <>
                         This search usually uses about{' '}
                         <span className="font-bold text-gray-900">{estimate.typicalCredits} credits</span>
-                        {' '}(never more than {estimate.maxCredits}) to find the {estimate.candidateLimit} best-matching candidates for this job.
+                        {' '}(never more than {estimate.maxCredits}) to find the {estimate.candidateLimit} best-matching candidates with contact details for this job.
                       </>
                     ) : (
                       <>
                         This search will use up to{' '}
                         <span className="font-bold text-gray-900">{estimate.maxCredits} credits</span>
-                        {' '}to find the {estimate.candidateLimit} best-matching candidates for this job.
+                        {' '}to find the {estimate.candidateLimit} best-matching candidates with contact details for this job.
                       </>
                     )}
                   </div>
@@ -318,7 +321,7 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
               <div className="text-xs text-gray-500 text-center">
                 {STAGE_LABELS[live.stage] || 'Working'}…
                 <div className="mt-1 text-gray-400">
-                  {live.checked} profile{live.checked === 1 ? '' : 's'} checked · {live.qualified} cleared the bar · {live.creditsUsed} credits used
+                  {live.checked} profile{live.checked === 1 ? '' : 's'} checked · {live.withContact ?? 0} with contact details · {live.qualified} cleared the bar · {live.creditsUsed} credits used
                 </div>
               </div>
             </div>
@@ -379,7 +382,7 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                 </div>
               )}
 
-              {sourcing && summary && (summary.below > 0 || summary.stoppedEarly || summary.outOfCredits || summary.scoringFailed > 0) && (
+              {sourcing && summary && (summary.below > 0 || summary.stoppedEarly || summary.outOfCredits || summary.budgetReached || summary.noContact > 0 || summary.scoringFailed > 0) && (
                 <div className="bg-amber-50 border border-amber-100 rounded-lg px-4 py-3 text-xs text-amber-800 space-y-1">
                   {summary.below > 0 && (
                     <div>
@@ -387,8 +390,16 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                       {' '}The other {summary.below} are the best of the rest, shown with their real score.
                     </div>
                   )}
+                  {summary.noContact > 0 && (
+                    <div>
+                      Every candidate has an email or phone number. {summary.noContact} profile{summary.noContact === 1 ? '' : 's'} with neither {summary.noContact === 1 ? 'was' : 'were'} skipped without being charged.
+                    </div>
+                  )}
                   {summary.stoppedEarly && (
                     <div>Stopped early: very few profiles matched this job, so no more credits were spent. Broadening the job's skills or experience may find more.</div>
+                  )}
+                  {summary.budgetReached && !summary.outOfCredits && (
+                    <div>Stopped at the {summary.budget}-credit limit for one search.</div>
                   )}
                   {summary.outOfCredits && <div>Sourcing credits ran out during the search.</div>}
                   {summary.scoringFailed > 0 && (
@@ -416,7 +427,9 @@ export default function ZepDBBulkSubmit({ jobId, jobTitle, onClose, onComplete, 
                       </div>
                       <div className="flex-1 min-w-0">
                         <div className="font-semibold text-gray-900 text-sm truncate">{c.name}</div>
-                        <div className="text-xs text-gray-400 truncate">{c.role} · {c.experienceYears}y exp</div>
+                        <div className="text-xs text-gray-400 truncate">
+                          {c.role} · {c.experienceYears}y exp{contactLabel(c) ? ` · ${contactLabel(c)}` : ''}
+                        </div>
                       </div>
                       {typeof c.relevance === 'number' && (
                         <span

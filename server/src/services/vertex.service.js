@@ -4,54 +4,58 @@
  * Used behind "Upload Resume from ZepDB": sourced candidates are saved as
  * ResumeData, so everything after sourcing is the normal ZepDB flow.
  *
- * Credits: a JD search is 2 credits for a whole page (up to 100 profiles); a
- * detailed-profile lookup is 1 credit per profile. Lookups are what cost money,
- * so the search page is ranked by title first and only the best few profiles
- * are looked up (VERTEX_LOOKUP_BUDGET), never the whole page.
+ * Credits (all billed only when something is returned):
+ *  - search: a JD search page (up to 100 profiles) is 2 credits; each further
+ *    page of the same search is a standard search, 1 credit;
+ *  - contact lookup: personal email 3 credits, phone 6 credits;
+ *  - detailed profile (needed to score a candidate): 1 credit.
+ * Sourcing looks up contact details first and only pays for, and scores, the
+ * full profile of candidates who have an email or a phone number.
  */
 
 const BASE_URL = "https://api.data-vertex.com/v1";
 
-// Candidates handed back per search. Every one has an email: candidates whose
-// email can't be found are never handed back.
+// Candidates handed back per search. Every one has an email or a phone
+// number: profiles without either are skipped before they are scored.
 export const VERTEX_SOURCE_LIMIT = Number(process.env.VERTEX_SOURCE_LIMIT) || 25;
-// Largest batch of profiles looked up (1 credit each) at once while picking those
-// candidates. Later batches shrink to what's still needed, judged by how many
-// lookups have turned into candidates so far.
+// Largest batch of profiles checked for contact details at once. Later batches
+// shrink to what's still needed, judged by how many checks have turned into
+// candidates so far.
 export const VERTEX_LOOKUP_BUDGET = Number(process.env.VERTEX_LOOKUP_BUDGET) || 30;
 // Smallest batch, so a run near its target doesn't crawl one profile at a time.
 export const VERTEX_LOOKUP_MIN_BATCH = 5;
+// Most credits one sourcing run may spend. Contact details are paid for before
+// a candidate is scored, so this cap is what keeps a run's cost predictable.
+export const VERTEX_RUN_CREDIT_BUDGET = Number(process.env.VERTEX_RUN_CREDIT_BUDGET) || 300;
+// Most search pages (100 profiles each) one run fetches across all filter tiers.
+export const VERTEX_MAX_PAGES = Number(process.env.VERTEX_MAX_PAGES) || 10;
 // Search page size: a page costs the same however many profiles it holds.
-const SEARCH_PAGE_SIZE = 100;
-// Minimum local relevance (0-100) a candidate needs against the JD to be preferred.
-export const VERTEX_MIN_RELEVANCE = Number(process.env.VERTEX_MIN_RELEVANCE) || 40;
+export const SEARCH_PAGE_SIZE = 100;
 // Quality bar a sourced candidate must clear to be handed back: CV score
 // above VERTEX_MIN_SCORE, and at least VERTEX_MIN_SKILL_MATCH of the required
 // skills with real evidence (AI skill score 50+).
 export const VERTEX_MIN_SCORE = Number(process.env.VERTEX_MIN_SCORE) || 70;
 export const VERTEX_MIN_SKILL_MATCH = Number(process.env.VERTEX_MIN_SKILL_MATCH) || 0.7;
-// When a batch of lookups doesn't yield enough candidates (qualified and with an
-// email), look up the next batch, widening the search when a page runs out. A run
-// looks up at most VERTEX_LOOKUP_BUDGET * VERTEX_LOOKUP_ROUNDS profiles in all.
-export const VERTEX_LOOKUP_ROUNDS = Number(process.env.VERTEX_LOOKUP_ROUNDS) || 8;
-// ...and no more than this many per candidate wanted, so a smaller target
-// also spends less when few profiles qualify.
-export const VERTEX_LOOKUPS_PER_CANDIDATE = Number(process.env.VERTEX_LOOKUPS_PER_CANDIDATE) || 5;
-export const lookupCap = () =>
-    Math.min(VERTEX_LOOKUP_BUDGET * VERTEX_LOOKUP_ROUNDS, VERTEX_SOURCE_LIMIT * VERTEX_LOOKUPS_PER_CANDIDATE);
 // Searches at most this many filter tiers (strictest first).
 export const VERTEX_MAX_SEARCHES = 4;
-// JD search costs 2 credits instead of 1 when it returns results.
+// A JD search page costs 2 credits when it returns results; later pages of the
+// same search are standard searches at 1 credit.
 export const SEARCH_CREDITS = 2;
+export const PAGE_CREDITS = 1;
+// Detailed profile, needed to score a candidate.
 export const LOOKUP_CREDITS = 1;
-// Personal email reveal: 3 credits, charged only when an email is found. Done
-// only for qualified candidates, and only as many as are still needed.
+// Contact reveals, each charged only when found.
 export const EMAIL_CREDITS = 3;
+export const PHONE_CREDITS = 6;
+// The most one candidate can cost: email, phone and profile all found.
+export const CANDIDATE_MAX_CREDITS = EMAIL_CREDITS + PHONE_CREDITS + LOOKUP_CREDITS;
 
-export const maxSourcingCredits = () =>
-    SEARCH_CREDITS * VERTEX_MAX_SEARCHES + lookupCap() * LOOKUP_CREDITS + VERTEX_SOURCE_LIMIT * EMAIL_CREDITS;
+export const maxSourcingCredits = () => VERTEX_RUN_CREDIT_BUDGET;
 
-const call = async (path, { method = "GET", body } = {}) => {
+// `partial`: a lookup answers 200 with success:false when the person has none
+// of the requested data. That is a normal "not found" for lookups, so return
+// the body and let the caller read data.contacts[0].success.
+const call = async (path, { method = "GET", body, partial = false } = {}) => {
     const apiKey = process.env.VERTEX_API_KEY || process.env.DATAVERTEX_API_KEY;
     if (!apiKey) throw new Error("Candidate sourcing is not configured.");
 
@@ -61,6 +65,7 @@ const call = async (path, { method = "GET", body } = {}) => {
         body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
+    if (partial && res.ok && data.success === false && Array.isArray(data.data?.contacts)) return data;
     if (!res.ok || data.success === false) {
         const err = new Error(data.message || `Sourcing request failed (${res.status})`);
         err.status = res.status;
@@ -74,23 +79,61 @@ export const getCreditsRemaining = async () => {
     return data.credits_remaining;
 };
 
+const pageOf = (data) => ({
+    profiles: data.data?.profiles || [],
+    creditsUsed: data.credits?.used || 0,
+    total: Number(data.data?.pagination?.total) || 0,
+});
+
+/**
+ * Criteria for the later pages of a search. DataVertex pages through a JD
+ * search with standard searches (1 credit a page) on the criteria it parsed
+ * from the JD (`jd_searched`). Page 1 also searched similar titles, so those
+ * join the titles; our own filters fill in what the parse leaves out (such as
+ * skill keywords), and excluded employers from both are kept.
+ */
+const continuationOf = (criteria, data) => {
+    const parsed = { ...(data.jd_searched || {}) };
+    const similar = [...(parsed.similar_titles || []), ...(data.similar_titles || [])];
+    delete parsed.similar_titles;
+    if (!data.jd_searched) return { criteria, includeSimilar: true };
+    const next = { ...criteria, ...parsed };
+    next.current_title = [...new Set([...(criteria.current_title || []), ...(parsed.current_title || []), ...similar]
+        .map(text).filter(Boolean))];
+    const excluded = [...new Set([...(criteria.current_employer || []), ...(parsed.current_employer || [])])];
+    if (excluded.length) next.current_employer = excluded;
+    return { criteria: next, includeSimilar: false };
+};
+
 /**
  * Search by job description (`jd_search`): DataVertex parses titles, location,
  * experience, major and industry out of the JD and merges them with `criteria`.
- * Falls back to plain structured criteria when no JD text is given.
+ * Falls back to plain structured criteria when no JD text is given. Returns the
+ * first page plus what searchNextPage needs to fetch the following ones.
  */
 export const searchProfiles = async (criteria, jdText) => {
     const body = { search_criteria: criteria, page_size: SEARCH_PAGE_SIZE, start: 1, include_similar_titles: true };
     if (jdText) body.jd_search = jdText;
     const data = await call("/search", { method: "POST", body });
-    return { profiles: data.data?.profiles || [], creditsUsed: data.credits?.used || 0 };
+    return { ...pageOf(data), continuation: continuationOf(criteria, data) };
 };
 
-export const lookupProfile = async (profile) => {
-    const identifier = profile.linkedin_url ? { linkedin_url: profile.linkedin_url } : { candidate_id: String(profile.id) };
+/** A later page of a search (`start` = 101, 201, ...): a standard search, 1 credit. */
+export const searchNextPage = async ({ criteria, includeSimilar }, start) => {
+    const body = { search_criteria: criteria, page_size: SEARCH_PAGE_SIZE, start };
+    if (includeSimilar) body.include_similar_titles = true;
+    return pageOf(await call("/search", { method: "POST", body }));
+};
+
+/** How DataVertex identifies a search hit in a lookup. */
+export const identifierFor = (hit) =>
+    hit.linkedin_url ? { linkedin_url: hit.linkedin_url } : { candidate_id: String(hit.id) };
+
+export const lookupProfile = async (hit) => {
     const data = await call("/lookup", {
         method: "POST",
-        body: { ...identifier, reveal_detailed_person_enrichment: true },
+        partial: true,
+        body: { ...identifierFor(hit), reveal_detailed_person_enrichment: true },
     });
     const contact = data.data?.contacts?.[0];
     return {
@@ -100,22 +143,25 @@ export const lookupProfile = async (profile) => {
 };
 
 /**
- * Personal email for a LinkedIn profile (`reveal_personal_email`). Returned at
- * data.contacts[0].profile.personal_email; billed only when one is found.
+ * Personal email and phone in one lookup (`reveal_personal_email` +
+ * `reveal_phone`), returned at data.contacts[0].profile.personal_email and
+ * .phone_number. Each is billed only when found: 3 credits for the email, 6
+ * for the phone. `none` is true when DataVertex reported it has neither.
  */
-export const lookupEmail = async (linkedinUrl) => {
+export const lookupContacts = async (identifier) => {
     const data = await call("/lookup", {
         method: "POST",
-        body: { linkedin_url: linkedinUrl, reveal_personal_email: true },
+        partial: true,
+        body: { ...identifier, reveal_personal_email: true, reveal_phone: true },
     });
     const contact = data.data?.contacts?.[0];
-    const email = contact?.success ? contactFromProfile(contact.profile).email : "";
     const creditsUsed = data.credits?.used || 0;
-    // Billed means DataVertex found one; if we can't read it, its shape changed.
-    if (creditsUsed && !email) {
-        console.warn("Sourcing email billed but not parsed; profile fields:", Object.keys(contact?.profile || {}).join(", "));
+    const { email, phone } = contact?.success ? contactFromProfile(contact.profile) : { email: "", phone: null };
+    // Billed means DataVertex found something; if we can't read it, its shape changed.
+    if (creditsUsed && !email && !phone) {
+        console.warn("Sourcing contact billed but not parsed; profile fields:", Object.keys(contact?.profile || {}).join(", "));
     }
-    return { email, creditsUsed };
+    return { email, phone, creditsUsed, none: contact?.success === false };
 };
 
 /**
@@ -125,6 +171,7 @@ export const lookupEmail = async (linkedinUrl) => {
 export const lookupPhone = async (linkedinUrl) => {
     const data = await call("/lookup", {
         method: "POST",
+        partial: true,
         body: { linkedin_url: linkedinUrl, reveal_phone: true },
     });
     const contact = data.data?.contacts?.[0];
