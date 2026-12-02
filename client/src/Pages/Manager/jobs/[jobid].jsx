@@ -334,6 +334,7 @@ const ManagerJobDetailPage = () => {
           ) : showScorecards ? (
             <JobScorecards
               t={t}
+              job={job}
               jobId={jobId}
               title={title}
               selectedId={new URLSearchParams(location.search).get('c')}

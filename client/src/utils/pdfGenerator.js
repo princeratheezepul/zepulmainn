@@ -177,22 +177,30 @@ const buildResumeAppendix = (resumeData) => {
   `;
 };
 
-// Generate the complete PDF content
-const generatePDFContent = (resumeData, note = '') => {
+// Interview score 0-100. `score` is out of `totalscore` (10 per question);
+// records from before totalscore was kept hold a 0-100 score on its own.
+const interviewPercentOf = (r) => {
+  const score = Number(r?.score) || 0;
+  const total = Number(r?.totalscore) || 0;
+  if (score > 0 && total > 0) return Math.round((score / total) * 100);
+  const results = r?.interviewEvaluation?.evaluationResults || [];
+  if (!score && results.length) {
+    return Math.round((results.reduce((sum, q) => sum + (Number(q?.score) || 0), 0) / results.length) * 10);
+  }
+  return Math.round(score);
+};
+
+// Generate the complete PDF content. `showCoding: false` leaves coding out,
+// for jobs that have no coding test.
+const generatePDFContent = (resumeData, note = '', { showCoding = true } = {}) => {
   // === Score extraction ===
   const cvScore = Math.round(resumeData.overallScore || resumeData.ats_score || 0);
-  const codingScore = Math.round(
-    resumeData.oa?.evaluation?.score || resumeData.avaloqOa?.evaluation?.score || 0
-  );
-  let interviewScore = Math.round(resumeData.score || 0);
-  if (!interviewScore && resumeData.interviewEvaluation?.evaluationResults?.length > 0) {
-    const total = resumeData.interviewEvaluation.evaluationResults.reduce(
-      (sum, r) => sum + (r.score || 0), 0
-    );
-    interviewScore = Math.round(
-      (total / resumeData.interviewEvaluation.evaluationResults.length) * 10
-    );
-  }
+  const rawCodingScore = [resumeData.oa?.evaluation?.score, resumeData.avaloqOa?.evaluation?.score]
+    .find((v) => typeof v === 'number' && Number.isFinite(v));
+  // Only a coding test that was actually taken, and counts for this job.
+  const hasCoding = showCoding && rawCodingScore != null;
+  const codingScore = Math.round(rawCodingScore || 0);
+  const interviewScore = interviewPercentOf(resumeData);
 
   // === Coding assessment metrics ===
   const submissions = resumeData.oa?.submissions || [];
@@ -268,13 +276,13 @@ const generatePDFContent = (resumeData, note = '') => {
     </div>
   `;
 
-  // === Section: 3 score circles ===
+  // === Section: score circles (coding only when it counts) ===
   const scoreRowHTML = `
-    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; border-bottom: 1px solid #e5e7eb;">
-      <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px 0; border-right: 1px solid #e5e7eb;">
+    <div style="display: grid; grid-template-columns: repeat(${hasCoding ? 3 : 2}, 1fr); border-bottom: 1px solid #e5e7eb;">
+      ${hasCoding ? `<div style="display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px 0; border-right: 1px solid #e5e7eb;">
         <div style="font-size: 10px; font-weight: 600; letter-spacing: 0.18em; color: #6b7280; text-transform: uppercase; margin-bottom: 8px;">CODING</div>
         ${scoreGaugeSVG(codingScore, '#22c55e')}
-      </div>
+      </div>` : ''}
       <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px 0; border-right: 1px solid #e5e7eb;">
         <div style="font-size: 10px; font-weight: 600; letter-spacing: 0.18em; color: #6b7280; text-transform: uppercase; margin-bottom: 8px;">CV STRENGTH</div>
         ${scoreGaugeSVG(cvScore, '#f59e0b')}
@@ -372,7 +380,7 @@ const generatePDFContent = (resumeData, note = '') => {
     ? 'All test cases passed'
     : `${passedQuestions} of ${totalQuestions} test cases passed`;
 
-  const codingAssessmentHTML = `
+  const codingAssessmentHTML = !hasCoding ? '' : `
     <div style="margin-bottom: 16px;">
       ${sectionLabel('Coding Assessment')}
       <div style="background: #f0fdf4; border-radius: 6px; padding: 12px 14px; display: flex; align-items: center; gap: 16px;">
@@ -437,9 +445,9 @@ const generatePDFContent = (resumeData, note = '') => {
 };
 
 // Main PDF generation function
-export const generateScorecardPDF = async (resumeData, note = '') => {
+export const generateScorecardPDF = async (resumeData, note = '', options = {}) => {
   try {
-    const printContent = generatePDFContent(resumeData, note);
+    const printContent = generatePDFContent(resumeData, note, options);
     const printWindow = window.open('', '_blank', 'width=800,height=600');
 
     printWindow.document.write(`

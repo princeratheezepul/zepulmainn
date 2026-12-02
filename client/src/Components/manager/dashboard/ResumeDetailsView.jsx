@@ -6,6 +6,16 @@ import { generateScorecardPDF } from '../../../utils/pdfGenerator';
 import { generateBlueprintPDF } from '../../../utils/zepPrepGenerator';
 import HiringDecisionScorecard from '../../scorecard/HiringDecisionScorecard';
 
+// The candidate's phone with its country code ("+91 9876543210"); empty when
+// there's no number on file, so nothing is shown instead of a stand-in.
+const formatPhone = (phone, countryCode) => {
+  const number = String(phone || '').trim();
+  if (!number) return '';
+  if (number.startsWith('+')) return number;
+  const code = String(countryCode || '').replace(/\D/g, '');
+  return code ? `+${code} ${number}` : number;
+};
+
 // Circular progress bar component - Fixed with proper circle rendering
 const CircularProgress = ({ percentage, size = 160, strokeWidth = 14 }) => {
   const radius = (size - strokeWidth) / 2;
@@ -400,8 +410,8 @@ const ResumeDetailsView = ({ resumeData, onBack }) => {
             <div className="flex flex-col items-center text-center gap-1 mb-0">
               <img src={`https://api.dicebear.com/8.x/initials/svg?seed=${resumeData.name}`} alt={resumeData.name} className="w-20 h-20 rounded-full border-2 border-gray-200 bg-green-600" />
               <div>
-                <div className="text-2xl font-bold text-gray-900">{resumeData.name || 'Prince Rathi'}</div>
-                <p className="text-gray-600 text-base">{resumeData.title || 'FullStack Developer'}</p>
+                <div className="text-2xl font-bold text-gray-900">{resumeData.name || 'Unnamed candidate'}</div>
+                {resumeData.title && <p className="text-gray-600 text-base">{resumeData.title}</p>}
               </div>
             </div>
 
@@ -419,36 +429,37 @@ const ResumeDetailsView = ({ resumeData, onBack }) => {
                     +{resumeData.skills.length - 4}
                   </span>
                 )}
-                {/* Fallback skills if none provided */}
                 {(!resumeData.skills || resumeData.skills.length === 0) && (
-                  <>
-                    <span className="bg-gray-100 text-gray-800 px-3 py-1 rounded-full text-sm font-medium">JavaScript</span>
-                    <span className="bg-gray-100 text-gray-800 px-3 py-1 rounded-full text-sm font-medium">TypeScript</span>
-                    <span className="bg-gray-100 text-gray-800 px-3 py-1 rounded-full text-sm font-medium">React.js</span>
-                    <span className="bg-gray-100 text-gray-800 px-3 py-1 rounded-full text-sm font-medium">Node.js</span>
-                    <span className="bg-gray-200 text-gray-700 px-3 py-1 rounded-full text-sm font-medium">+6</span>
-                  </>
+                  <span className="text-sm text-gray-400">No skills listed</span>
                 )}
               </div>
 
-              {/* Contact Information */}
+              {/* Contact Information: only what's on file for this candidate */}
               <div className="flex flex-wrap items-center gap-4 text-sm text-gray-600">
-                <span className="flex items-center gap-2">
-                  <Mail size={16} />
-                  {resumeData.email || 'rathi.prince2@gmail.com'}
-                </span>
-                <span className="flex items-center gap-2">
-                  <Phone size={16} />
-                  {resumeData.phone || '9690389156'}
-                </span>
-                <span className="flex items-center gap-2">
-                  <Briefcase size={16} />
-                  {resumeData.experience || 'Less than 1 year'}
-                </span>
-                <span className="flex items-center gap-2">
-                  <MapPin size={16} />
-                  {resumeData.location || 'Himachal Pradesh, India'}
-                </span>
+                {resumeData.email && (
+                  <span className="flex items-center gap-2">
+                    <Mail size={16} />
+                    {resumeData.email}
+                  </span>
+                )}
+                {formatPhone(resumeData.phone, resumeData.countryCode) && (
+                  <span className="flex items-center gap-2">
+                    <Phone size={16} />
+                    {formatPhone(resumeData.phone, resumeData.countryCode)}
+                  </span>
+                )}
+                {resumeData.experience && (
+                  <span className="flex items-center gap-2">
+                    <Briefcase size={16} />
+                    {resumeData.experience}
+                  </span>
+                )}
+                {resumeData.location && (
+                  <span className="flex items-center gap-2">
+                    <MapPin size={16} />
+                    {resumeData.location}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -593,11 +604,13 @@ const ResumeDetailsView = ({ resumeData, onBack }) => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-5 mb-8">
               <div className="application-detail-item">
                 <span className="block text-sm font-semibold text-gray-700">Position Applied</span>
-                <p className="text-base text-gray-900 font-medium">{resumeData.applicationDetails?.position || 'Test Job'}</p>
+                <p className="text-base text-gray-900 font-medium">{resumeData.applicationDetails?.position || resumeData.jobId?.jobtitle || 'N/A'}</p>
               </div>
               <div className="application-detail-item">
                 <span className="block text-sm font-semibold text-gray-700">Application Date</span>
-                <p className="text-base text-gray-900 font-medium">{resumeData.applicationDetails?.date || '7/21/2025'}</p>
+                <p className="text-base text-gray-900 font-medium">
+                  {resumeData.applicationDetails?.date || (resumeData.createdAt ? new Date(resumeData.createdAt).toLocaleDateString() : 'N/A')}
+                </p>
               </div>
               <div className="application-detail-item">
                 <span className="block text-sm font-semibold text-gray-700">Notice Period</span>
@@ -605,15 +618,15 @@ const ResumeDetailsView = ({ resumeData, onBack }) => {
               </div>
               <div className="application-detail-item">
                 <span className="block text-sm font-semibold text-gray-700">Application Source</span>
-                <p className="text-base text-gray-900 font-medium">{resumeData.applicationDetails?.source || 'Website'}</p>
+                <p className="text-base text-gray-900 font-medium">{resumeData.applicationDetails?.source || 'N/A'}</p>
               </div>
             </div>
 
             {/* About Section */}
             <div className="mb-8">
               <div className="text-lg font-semibold text-gray-900 mb-3">About</div>
-              <p className="text-base text-gray-700 leading-relaxed">
-                {resumeData.about || 'Prince Rathi is a FullStack + Devops Developer with experience in building and deploying various projects. He has won several hackathons and showcases skills in various programming languages and frameworks.'}
+              <p className={`text-base leading-relaxed ${resumeData.about ? 'text-gray-700' : 'text-gray-400'}`}>
+                {resumeData.about || 'No summary provided.'}
               </p>
             </div>
 

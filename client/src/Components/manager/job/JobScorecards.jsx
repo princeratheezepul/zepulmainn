@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import { codingTestOf, hasScorecard, initialsOf } from '../../dashboard/dashboardUtils';
 import { interviewDone } from '../dashboard/zeusModel';
-import { AT_CLIENT, scoresOf, overallOf, firstName } from './candidateScores';
+import { AT_CLIENT, codingCounts, scoresOf, overallOf, firstName } from './candidateScores';
 import { generateScorecardPDF } from '../../../utils/pdfGenerator';
 import ResumeDetailsView from '../dashboard/ResumeDetailsView';
 
@@ -41,8 +41,10 @@ export const useSnapshots = (r) => {
  * Scorecards for one job: every candidate with an interview result, ranked,
  * and the selected candidate's scorecard: coding, CV strength and interview
  * scores, strengths and what to probe, the interview summary and proctoring.
+ * Coding is left out entirely on a job whose brief has no coding test.
  */
-const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandidates }) => {
+const JobScorecards = ({ t, job, jobId, title, selectedId, onSelect, onBack, onCandidates }) => {
+  const coding = codingCounts(job);
   const [resumes, setResumes] = useState(null);
   const [busy, setBusy] = useState('');
   const [full, setFull] = useState(false);
@@ -62,11 +64,11 @@ const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandid
   // Every candidate on the job, so any one can be opened from anywhere. Those
   // with an interview result come first, then each group by overall score.
   const ranked = useMemo(() => (resumes || [])
-    .map((r) => ({ r, overall: overallOf(r), scored: interviewDone(r) || hasScorecard(r) }))
-    .sort((a, b) => (b.scored - a.scored) || ((b.overall ?? -1) - (a.overall ?? -1))), [resumes]);
+    .map((r) => ({ r, overall: overallOf(r, job), scored: interviewDone(r) || hasScorecard(r) }))
+    .sort((a, b) => (b.scored - a.scored) || ((b.overall ?? -1) - (a.overall ?? -1))), [resumes, job]);
 
   const current = ranked.find((x) => String(x.r._id) === String(selectedId))?.r || ranked[0]?.r || null;
-  const shots = useSnapshots(current);
+  const shots = useSnapshots(coding ? current : null);
 
   // Rings count up each time a scorecard opens.
   useEffect(() => {
@@ -106,7 +108,7 @@ const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandid
   const downloadPdf = async () => {
     if (!current) return;
     setBusy('pdf');
-    try { await generateScorecardPDF(current, current.addedNotes || ''); } catch (err) { toast.error('Could not create the PDF'); console.error(err); } finally { setBusy(''); }
+    try { await generateScorecardPDF(current, current.addedNotes || '', { showCoding: coding }); } catch (err) { toast.error('Could not create the PDF'); console.error(err); } finally { setBusy(''); }
   };
 
   const share = async () => {
@@ -181,11 +183,11 @@ const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandid
     );
   }
 
-  const s = scoresOf(current);
-  const overall = overallOf(current);
+  const s = scoresOf(current, job);
+  const overall = overallOf(current, job);
   // No verdict on the CV alone: it waits for the interview.
   const verdict = verdictOf(s.interview == null ? null : overall, t);
-  const test = codingTestOf(current);
+  const test = coding ? codingTestOf(current) : null;
   const evalc = test?.evaluation || {};
   const answered = (test?.submissions || []).length;
   const asked = (test?.questions || []).length;
@@ -202,10 +204,10 @@ const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandid
   const revealed = AT_CLIENT.includes(current.status);
   const phone = current.phone ? (revealed ? `${current.countryCode ? `+${current.countryCode} ` : ''}${current.phone}` : '•••• •••••• (revealed on shortlist)') : null;
   const rings = [
-    { label: 'CODING', v: s.coding, c: t.ok },
+    coding && { label: 'CODING', v: s.coding, c: t.ok },
     { label: 'CV STRENGTH', v: s.cv, c: t.warn },
     { label: 'INTERVIEW', v: s.interview, c: t.accent },
-  ].map((g, i) => {
+  ].filter(Boolean).map((g, i) => {
     const k = ease(p * 1.3 - i * 0.12);
     return { ...g, shown: g.v == null ? '—' : Math.round(g.v * k), dash: (RING * (1 - ((g.v || 0) / 100) * k)).toFixed(1) };
   });
@@ -253,7 +255,7 @@ const JobScorecards = ({ t, jobId, title, selectedId, onSelect, onBack, onCandid
             <span style={{ marginLeft: 'auto', fontSize: 12.5, fontWeight: 600, padding: '5px 10px', borderRadius: 6, background: verdict.bg, color: verdict.fg }}>{verdict.label}</span>
           </header>
 
-          <div className="zsc-rings" style={{ borderBottom: `1px solid ${t.line}` }}>
+          <div className="zsc-rings" style={{ borderBottom: `1px solid ${t.line}`, gridTemplateColumns: `repeat(${rings.length}, minmax(0, 1fr))` }}>
             {rings.map((g) => (
               <div key={g.label} style={{ textAlign: 'center', padding: '20px 8px', borderRight: `1px solid ${t.line}` }}>
                 <span style={{ ...MONO, fontSize: 10.5, letterSpacing: '0.16em', color: t.faint }}>{g.label}</span>

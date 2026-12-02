@@ -142,6 +142,14 @@ export const generateAssessmentForResume = async (resumeId) => {
   if (!resume) throw new Error("Resume not found");
   const job = resume.jobId;
   if (!job) throw new Error("Job not found on resume");
+  // A job whose brief says "no coding test" never sends one, whoever asks.
+  // Older jobs have no brief (the false is only the schema default), and
+  // recruiters still send tests on those by hand.
+  if (job.intake?.codingTest?.required === false && !job.$isDefault("intake.codingTest.required")) {
+    const err = new Error("This job doesn't include a coding test. Turn the coding test on in the job's settings to send one.");
+    err.status = 400;
+    throw err;
+  }
 
   let questionData;
 
@@ -333,7 +341,7 @@ export const generateAssessment = async (req, res) => {
     });
   } catch (error) {
     console.error("Error generating assessment:", error);
-    const status = error.message === "Resume not found" ? 404 : 500;
+    const status = error.status || (error.message === "Resume not found" ? 404 : 500);
     res.status(status).json({ message: error.message || "Failed to generate assessment", error: error.message });
   }
 };

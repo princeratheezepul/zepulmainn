@@ -3,7 +3,7 @@ import toast from 'react-hot-toast';
 import { initialsOf } from '../../dashboard/dashboardUtils';
 import { interviewDone } from '../dashboard/zeusModel';
 import { generateBlueprintPDF, buildBlueprintDocumentHtml } from '../../../utils/zepPrepGenerator';
-import { AT_CLIENT, scoresOf, overallOf, firstName, experienceLabel, phoneLabel } from './candidateScores';
+import { AT_CLIENT, codingCounts, scoresOf, overallOf, firstName, experienceLabel, phoneLabel } from './candidateScores';
 
 const MONO = { fontFamily: 'var(--zcc-mono)' };
 const authToken = () => JSON.parse(localStorage.getItem('userInfo') || 'null')?.data?.accessToken;
@@ -43,8 +43,8 @@ const JobShortlist = ({ t, job, jobId, title, onBack, onOpenScorecard, prepOnly 
   // Interviewed and still in the running, plus anyone already shortlisted.
   const cands = useMemo(() => (resumes || [])
     .filter((r) => AT_CLIENT.includes(r.status) || (interviewDone(r) && r.status !== 'rejected'))
-    .map((r) => ({ r, overall: overallOf(r), s: scoresOf(r) }))
-    .sort((a, b) => (b.overall ?? -1) - (a.overall ?? -1)), [resumes]);
+    .map((r) => ({ r, overall: overallOf(r, job), s: scoresOf(r, job) }))
+    .sort((a, b) => (b.overall ?? -1) - (a.overall ?? -1)), [resumes, job]);
   const shortlisted = cands.filter((c) => AT_CLIENT.includes(c.r.status));
 
   const setBusyFor = (id, v) => setBusy((b) => ({ ...b, [id]: v }));
@@ -154,10 +154,10 @@ const JobShortlist = ({ t, job, jobId, title, onBack, onOpenScorecard, prepOnly 
             const phone = phoneLabel(r);
             const meta = [experienceLabel(r, true), r.location].filter(Boolean).join(' · ') || r.title || '—';
             const bars = [
-              { l: 'Coding', v: s.coding, c: t.ok },
+              codingCounts(job) && { l: 'Coding', v: s.coding, c: t.ok },
               { l: 'CV', v: s.cv, c: t.warn },
               { l: 'Interview', v: s.interview, c: t.accent },
-            ];
+            ].filter(Boolean);
             const isBusy = busy[r._id] === 'shortlist';
             return (
               <article key={r._id} className="zcc-in" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 16, borderRadius: 16, background: t.panel, border: `1px solid ${on ? t.ok : t.line}`, animationDelay: `${Math.min(i, 8) * 0.08}s`, transition: 'border-color .3s ease' }}>

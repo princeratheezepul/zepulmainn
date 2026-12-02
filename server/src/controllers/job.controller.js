@@ -231,7 +231,16 @@ export const getJobById = async (req, res) => {
       return res.status(404).json({ message: 'Job not found' });
     }
 
-    return res.status(200).json({ job });
+    // Jobs created before the intake brief never chose whether to have a
+    // coding test; their `false` is only the schema default. Send null for
+    // those so the manager's scorecard can tell them apart from jobs that
+    // chose not to have one.
+    const body = job.toJSON();
+    if (body.intake?.codingTest && job.$isDefault('intake.codingTest.required')) {
+      body.intake.codingTest.required = null;
+    }
+
+    return res.status(200).json({ job: body });
   } catch (error) {
     console.error('Error fetching job:', error);
     return res.status(500).json({ message: 'Server error' });

@@ -53,6 +53,19 @@ const meetingSchema = new mongoose.Schema(
     vapiCallId: {
       type: String,
     },
+    // When the candidate started the interview (startMeeting).
+    startedAt: {
+      type: Date,
+    },
+    // When the interview result was written to the candidate. Unset means the
+    // sweep in interviewEvaluation.service.js still has to fetch and score it.
+    evaluatedAt: {
+      type: Date,
+    },
+    evaluationAttempts: {
+      type: Number,
+      default: 0,
+    },
     joinConfig: {
       type: mongoose.Schema.Types.Mixed,
       default: null,

@@ -34,6 +34,7 @@ import confirmRoutes from "./routes/confirm.route.js";
 import jobDescriptionSessionRoutes from "./routes/jobDescriptionSession.routes.js";
 import hackerrankRoutes from "./routes/hackerrank.routes.js";
 import { expireStaleMeetings } from "./services/meeting.service.js";
+import { finalizePendingInterviews } from "./services/interviewEvaluation.service.js";
 import { cleanupExpiredSessions } from "./utils/sessionManager.js";
 const app = express();
 
@@ -203,3 +204,16 @@ setInterval(async () => {
     console.error("Meeting cleanup error:", error);
   }
 }, 60 * 60 * 1000);
+
+// Score AI interviews that ended without the result being recorded (webhook
+// lost, browser closed): fetch each call from Vapi and evaluate it.
+const runInterviewSweep = async () => {
+  try {
+    const evaluated = await finalizePendingInterviews();
+    if (evaluated > 0) console.log(`Interview sweep: scored ${evaluated} interview(s)`);
+  } catch (error) {
+    console.error("Interview sweep error:", error);
+  }
+};
+setTimeout(runInterviewSweep, 60 * 1000);
+setInterval(runInterviewSweep, 5 * 60 * 1000);

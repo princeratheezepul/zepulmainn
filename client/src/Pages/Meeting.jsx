@@ -24,6 +24,9 @@ const Meeting = () => {
   const captureIntervalRef = useRef(null); // proctoring capture loop
   const mediaStreamRef = useRef(null);
   const vapiRef = useRef(null);
+  const callIdRef = useRef(null); // Vapi call id, from vapi.start()
+  const endSentRef = useRef(false);
+  const callStartedRef = useRef(false);
   const timerIntervalRef = useRef(null);
   const gracePeriodRef = useRef(null);
   const warningsShownRef = useRef(new Set()); // Track which warnings have been shown
@@ -205,19 +208,7 @@ const Meeting = () => {
               mediaStreamRef.current.getTracks().forEach((t) => t.stop());
             }
 
-            // Notify backend
-            try {
-              await fetch(getApiUrl(`/api/meetings/${token}/end`), {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                },
-              }).catch((err) => {
-                console.error("Failed to notify backend of auto-end:", err);
-              });
-            } catch (err) {
-              console.error("Error notifying backend:", err);
-            }
+            await notifyEnded();
 
             setIsSpeaking(false);
             setTimeRemaining(null);
@@ -242,6 +233,21 @@ const Meeting = () => {
       };
     }
   }, [gracePeriodActive, isConnected, token]);
+
+  // Tell the server the interview is over so it records the result. Sent once,
+  // however the call ended: the candidate clicked End, the time ran out, or
+  // the interviewer closed the call. keepalive lets it finish if the page is
+  // closing. The call id lets the server fetch the transcript from Vapi.
+  const notifyEnded = () => {
+    if (endSentRef.current) return Promise.resolve();
+    endSentRef.current = true;
+    return fetch(getApiUrl(`/api/meetings/${token}/end`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callId: callIdRef.current }),
+      keepalive: true,
+    }).catch((err) => console.error("Failed to notify backend of interview end:", err));
+  };
 
   const startInterview = async () => {
     if (!token || starting || isConnected) return;
@@ -269,6 +275,7 @@ const Meeting = () => {
       vapiRef.current = vapi;
 
       vapi.on("call-start", () => {
+        callStartedRef.current = true;
         setStarting(false);
         setIsConnected(true);
         setInterviewStartTime(new Date());
@@ -280,6 +287,7 @@ const Meeting = () => {
       });
 
       vapi.on("call-end", () => {
+        if (callStartedRef.current) notifyEnded();
         setIsConnected(false);
         setIsSpeaking(false);
         setTimeRemaining(null);
@@ -325,7 +333,9 @@ const Meeting = () => {
       // Hard stop on the call itself at the interview's length, so it can't run
       // past it even if this page is closed or its timer is held up.
       const maxDurationSeconds = Math.min(45, Math.max(1, Number(meeting?.durationMinutes) || 10)) * 60;
-      vapi.start(joinConfig.assistantId, { maxDurationSeconds });
+      vapi.start(joinConfig.assistantId, { maxDurationSeconds })
+        .then((call) => { if (call?.id) callIdRef.current = call.id; })
+        .catch((err) => console.error("Vapi start failed:", err));
     } catch (err) {
       console.error(err);
       setError(err.message || "Unable to start interview");
@@ -363,15 +373,7 @@ const Meeting = () => {
       warningsShownRef.current.clear();
 
       // Notify backend that meeting was ended
-      await fetch(getApiUrl(`/api/meetings/${token}/end`), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      }).catch((err) => {
-        console.error("Failed to notify backend of meeting end:", err);
-        // Don't show error to user, call is already stopped
-      });
+      await notifyEnded();
 
       setIsConnected(false);
       setIsSpeaking(false);

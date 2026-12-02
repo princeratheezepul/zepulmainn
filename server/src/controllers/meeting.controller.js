@@ -1,83 +1,22 @@
 import crypto from "crypto";
-import OpenAI from "openai";
 import { Meeting } from "../models/meeting.model.js";
 import { Job } from "../models/job.model.js";
 import { intakePromptContext } from "../utils/jobIntake.js";
 import { interviewMinutesFor, capInterviewMinutes } from "../utils/interviewDuration.js";
 import Resume from "../models/resume.model.js";
 import Recruiter from "../models/recruiter.model.js";
-import Scorecard from "../models/scorecard.model.js";
 import { startWebCallForMeeting, deleteAssistant } from "../services/vapi.service.js";
+import {
+  finalizeInterviewForMeeting,
+  completeMeetingSoon,
+  isSyntheticCallId,
+} from "../services/interviewEvaluation.service.js";
 import {
   sendMeetingInviteEmail,
   sendMeetingCancelEmail,
   sendMeetingRescheduleEmail,
 } from "../services/email.service.js";
 import { isS3Configured, uploadBufferToS3, getSignedImageUrl } from "../utils/s3.js";
-
-const openai = process.env.OPENAI_API ? new OpenAI({ apiKey: process.env.OPENAI_API }) : null;
-const INTERVIEW_SUMMARY_MODEL = "gpt-4o-mini";
-
-/**
- * Generates a 5-6 bullet summary + an overall performance score (0-100) from a transcript.
- * Both come from a single OpenAI call so we don't pay for two round-trips.
- * Returns { bullets: string[], score: number | null }. score is null when AI can't produce one.
- */
-const generateInterviewSummaryAndScore = async (transcript, jobTitle) => {
-  if (!openai || !transcript || transcript.trim().length < 50) {
-    return { bullets: [], score: null };
-  }
-  try {
-    const prompt = `You are summarizing and scoring an AI-led job interview transcript for a recruiter's scorecard.
-
-Job Role: ${jobTitle || "Unspecified"}
-
-Transcript:
-"""
-${transcript.slice(0, 12000)}
-"""
-
-Return ONLY a JSON object in this exact shape:
-{
-  "bullets": ["...", "...", "...", "...", "..."],
-  "score": <integer 0-100>
-}
-
-Rules for "bullets":
-- Produce 5 to 6 bullets total.
-- Each bullet should be 1-2 sentences (max ~30 words).
-- Cover: communication, technical depth, problem-solving approach, notable strengths, notable gaps/concerns, overall fit.
-- Be specific to what was actually said — no generic filler.
-- No leading "•" or "-" — just the sentence text.
-
-Rules for "score":
-- Integer between 0 and 100 reflecting overall interview performance for the role.
-- Calibration: 80+ truly strong; 60-79 solid hire-worthy; 40-59 mixed/borderline; <40 weak.
-- Be conservative — most candidates land 50-75. Don't inflate.
-- If the transcript is too short or off-topic to judge, return 0.`;
-
-    const completion = await openai.chat.completions.create({
-      model: INTERVIEW_SUMMARY_MODEL,
-      messages: [{ role: "user", content: prompt }],
-      response_format: { type: "json_object" },
-    });
-    const raw = completion.choices?.[0]?.message?.content || "{}";
-    const parsed = JSON.parse(raw);
-    const bullets = (Array.isArray(parsed.bullets) ? parsed.bullets : [])
-      .map((b) => (typeof b === "string" ? b.trim() : ""))
-      .filter(Boolean)
-      .slice(0, 6);
-    let score = null;
-    const rawScore = parseFloat(parsed.score);
-    if (!isNaN(rawScore)) {
-      score = Math.min(Math.max(Math.round(rawScore), 0), 100);
-    }
-    return { bullets, score };
-  } catch (err) {
-    console.error("[interviewSummary] generation failed:", err.message);
-    return { bullets: [], score: null };
-  }
-};
 
 const FRONTEND_URL =
   process.env.FRONTEND_URL ||
@@ -88,10 +27,6 @@ const trimText = (text = "", limit = 2500) => {
   if (!text) return "";
   return text.length > limit ? `${text.slice(0, limit)}...` : text;
 };
-
-const isSyntheticCallId = (callId) =>
-  typeof callId === "string" &&
-  (callId.startsWith("web-call-") || callId.startsWith("mock-call-"));
 
 export const createMeeting = async (req, res) => {
   try {
@@ -504,6 +439,7 @@ export const startMeeting = async (req, res) => {
     }
 
     meeting.status = "active";
+    meeting.startedAt = new Date();
     if (callId && !isSyntheticCallId(callId)) {
       meeting.vapiCallId = callId;
     }
@@ -521,213 +457,39 @@ export const startMeeting = async (req, res) => {
   }
 };
 
-/**
- * Fetch transcript from Vapi API for a given call ID (fallback when webhooks don't deliver)
- */
-const fetchTranscriptFromVapi = async (callId) => {
-  const VAPI_API_KEY = process.env.VAPI_API_KEY;
-  const VAPI_BASE_URL = process.env.VAPI_BASE_URL || "https://api.vapi.ai";
-
-  if (!VAPI_API_KEY || !callId) {
-    console.warn("Cannot fetch transcript: missing API key or callId");
-    return null;
-  }
-
-  try {
-    const endpoint = `${VAPI_BASE_URL}/call/${callId}`;
-    const response = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${VAPI_API_KEY}`,
-      },
-    });
-
-    if (!response.ok) {
-      console.error(`Failed to fetch call data: ${response.status}`);
-      return null;
-    }
-
-    const callData = await response.json();
-    // Try multiple possible locations for transcript
-    return callData?.transcript ||
-      callData?.messages?.map(m => m.content).join("\n") ||
-      callData?.endOfCallReport?.transcript ||
-      null;
-  } catch (error) {
-    console.error("Error fetching transcript from Vapi:", error.message);
-    return null;
-  }
-};
-
-/**
- * Mark interview as completed on the Resume side.
- * Always sets interviewEvaluation.evaluatedAt so the UI can hide the "Schedule AI Interview" CTA.
- * If meeting.report.scores exists, also computes the final score + per-criterion evaluation results.
- * Idempotent: safe to call multiple times (e.g. endMeeting + later webhook).
- */
-const finalizeInterviewForMeeting = async (meeting) => {
-  if (!meeting?.resumeId) return;
-
-  const update = {
-    "interviewEvaluation.evaluatedAt": new Date(),
-  };
-  let finalScore = null;
-
-  const scores = meeting?.report?.scores;
-  if (scores) {
-    try {
-      let totalScore = 0;
-      let count = 0;
-      const evaluationResults = [];
-
-      if (Array.isArray(scores)) {
-        scores.forEach((s) => {
-          const val = parseFloat(s.score ?? s.value);
-          if (!isNaN(val)) {
-            totalScore += val;
-            count++;
-            evaluationResults.push({ criterion: s.name || s.criterion || "General", score: val });
-          }
-        });
-      } else if (typeof scores === "object") {
-        Object.entries(scores).forEach(([key, val]) => {
-          const numVal = parseFloat(val);
-          if (!isNaN(numVal)) {
-            totalScore += numVal;
-            count++;
-            evaluationResults.push({ criterion: key, score: numVal });
-          }
-        });
-      }
-
-      if (count > 0) {
-        const average = totalScore / count;
-        // Vapi scores are typically 0-10; if so, scale to 0-100. Otherwise assume already 0-100.
-        finalScore = Math.round(average <= 10 ? average * 10 : average);
-        finalScore = Math.min(Math.max(finalScore, 0), 100);
-
-        update.score = finalScore;
-        if (meeting?.report?.recommendation) {
-          update.recommendation = meeting.report.recommendation;
-        }
-        update["interviewEvaluation.evaluationResults"] = evaluationResults.map((r) => ({
-          question: r.criterion,
-          score: r.score,
-        }));
-
-        console.log(`Updating Resume ${meeting.resumeId} with score: ${finalScore}`);
-      }
-    } catch (err) {
-      console.error("Error computing interview scores:", err);
-    }
-  }
-
-  // AI summary bullets + fallback score — both derived from the transcript in one OpenAI call.
-  // The fallback score is what shows up under "Interview Performance" in the scorecard when
-  // Vapi's end-of-call-report didn't include usable scores.
-  let summaryBullets = [];
-  if (meeting?.transcript) {
-    try {
-      const populated = meeting.populated?.("jobId")
-        ? meeting
-        : await meeting.populate?.("jobId");
-      const jobTitle = (populated?.jobId?.jobtitle) || meeting?.jobId?.jobtitle || "";
-      const { bullets, score: aiScore } = await generateInterviewSummaryAndScore(meeting.transcript, jobTitle);
-      summaryBullets = bullets;
-      if (summaryBullets.length) {
-        update["interviewEvaluation.aiInterviewSummary"] = summaryBullets;
-      }
-      // Use the AI-derived score only when Vapi didn't deliver one we could compute.
-      if (finalScore === null && aiScore !== null) {
-        finalScore = aiScore;
-        update.score = aiScore;
-        console.log(`Using AI-derived interview score for Resume ${meeting.resumeId}: ${aiScore}`);
-      }
-    } catch (err) {
-      console.error("Error generating interview summary:", err);
-    }
-  }
-
-  try {
-    await Resume.findByIdAndUpdate(meeting.resumeId, update);
-  } catch (err) {
-    console.error("Error updating Resume on interview completion:", err);
-  }
-
-  // Mirror onto Scorecard (if one exists for this resume) so the manager scorecard view stays in sync.
-  // Scorecard.resumeId in this codebase can reference either Resume or ResumeData depending on
-  // the creation flow, so we match on either id.
-  try {
-    const resumeDoc = await Resume.findById(meeting.resumeId).select("resumeDataId");
-    const candidateOrResumeIds = [meeting.resumeId];
-    if (resumeDoc?.resumeDataId) candidateOrResumeIds.push(resumeDoc.resumeDataId);
-
-    const scorecardUpdate = {};
-    if (finalScore !== null) scorecardUpdate.interviewScore = finalScore;
-    if (summaryBullets.length) scorecardUpdate.aiInterviewSummary = summaryBullets;
-
-    if (Object.keys(scorecardUpdate).length > 0) {
-      const result = await Scorecard.updateMany(
-        { resumeId: { $in: candidateOrResumeIds } },
-        { $set: scorecardUpdate }
-      );
-      if (result.modifiedCount > 0) {
-        console.log(`Updated ${result.modifiedCount} Scorecard(s) for resume ${meeting.resumeId}`);
-      }
-    }
-  } catch (err) {
-    console.error("Error updating Scorecard on interview completion:", err);
-  }
-};
-
+// Called by the candidate's browser when the call ends, however it ended (they
+// clicked End, the time ran out, or the interviewer closed the call). Safe to
+// call more than once. The browser sends the Vapi call id it got from
+// vapi.start(), so the transcript can be fetched without waiting for a webhook.
 export const endMeeting = async (req, res) => {
   try {
     const { token } = req.params;
+    const callId = typeof req.body?.callId === "string" ? req.body.callId.trim() : "";
     const meeting = await Meeting.findOne({ token });
 
     if (!meeting) return res.status(404).json({ message: "Meeting not found" });
 
+    if (meeting.status === "completed") {
+      return res.status(200).json({ message: "Meeting already ended", meeting: { id: meeting._id, status: meeting.status } });
+    }
     if (meeting.status !== "active") {
       return res.status(400).json({
         message: `Meeting is not active. Current status: ${meeting.status}`
       });
     }
 
-    // If we have a callId but no transcript, try to fetch it from Vapi API
-    // This is a fallback in case webhooks didn't deliver the transcript (e.g., on ejection)
-    if (meeting.vapiCallId && !meeting.transcript) {
-      if (isSyntheticCallId(meeting.vapiCallId)) {
-        console.warn("Skipping transcript fetch for synthetic callId:", meeting.vapiCallId);
-      } else {
-        const transcript = await fetchTranscriptFromVapi(meeting.vapiCallId);
-        if (transcript) {
-          meeting.transcript = transcript;
-          console.log("Transcript fetched from Vapi API, length:", transcript.length);
-        } else {
-          console.warn("Could not fetch transcript from Vapi API - may not be available yet");
-        }
-      }
-    } else if (meeting.transcript) {
-      console.log("Transcript already exists in database, length:", meeting.transcript.length);
-    }
-
+    if (callId && !isSyntheticCallId(callId) && !meeting.vapiCallId) meeting.vapiCallId = callId;
     meeting.status = "completed";
     await meeting.save();
 
-    // Mirror the webhook end-of-call-report processing so the Resume reflects "interview done"
-    // even when the candidate ends manually before Vapi delivers the final report.
-    // If the webhook later fires with scores, finalizeInterviewForMeeting will fill them in.
-    await finalizeInterviewForMeeting(meeting);
-
-    // Note: Not deleting assistant to preserve webhook functionality
+    // Vapi takes a few seconds after the call to make the transcript
+    // available, so score it shortly. If that fails, finalizePendingInterviews
+    // picks the meeting up again.
+    if (!meeting.evaluatedAt) completeMeetingSoon(meeting._id);
 
     return res.status(200).json({
       message: "Meeting ended successfully",
-      meeting: {
-        id: meeting._id,
-        status: meeting.status,
-        transcriptLength: meeting.transcript?.length || 0,
-      },
+      meeting: { id: meeting._id, status: meeting.status },
     });
   } catch (error) {
     console.error("Error ending meeting:", error);
@@ -979,11 +741,11 @@ export const handleVapiWebhook = async (req, res) => {
         meeting.status = "completed";
 
         // Get transcript from various possible locations
-        const finalTranscript = message?.transcript ||
+        const finalTranscript = message?.artifact?.transcript ||
+          message?.transcript ||
           call?.transcript ||
           message?.transcriptText ||
           message?.endOfCallReport?.transcript ||
-          call?.transcript ||
           req.body?.transcript ||
           meeting.transcript;
 
@@ -991,7 +753,7 @@ export const handleVapiWebhook = async (req, res) => {
           meeting.transcript = finalTranscript;
         }
 
-        meeting.recordingUrl = call?.recordingUrl || message?.recordingUrl || message?.recording?.url || req.body?.recordingUrl;
+        meeting.recordingUrl = message?.artifact?.recordingUrl || call?.recordingUrl || message?.recordingUrl || message?.recording?.url || req.body?.recordingUrl;
         meeting.toolOutputs = message?.toolCalls || message?.toolOutputs || call?.toolOutputs;
 
         // Extract report data
@@ -1001,9 +763,11 @@ export const handleVapiWebhook = async (req, res) => {
         meeting.report.scores = meeting.report.scores || report.scores || report.metrics;
         meeting.report.recommendation = meeting.report.recommendation || report.recommendation;
 
-        // Shared completion logic (also called by manual endMeeting): always sets
-        // interviewEvaluation.evaluatedAt; sets score/recommendation when scores are present.
-        await finalizeInterviewForMeeting(meeting);
+        // Scores the transcript onto the candidate. If that can't be done yet,
+        // finalizePendingInterviews retries.
+        if (!meeting.evaluatedAt && (await finalizeInterviewForMeeting(meeting))) {
+          meeting.evaluatedAt = new Date();
+        }
 
         console.log("Meeting completed. Transcript length:", meeting.transcript?.length || 0);
         console.log("Recording URL:", meeting.recordingUrl);
