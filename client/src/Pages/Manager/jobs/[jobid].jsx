@@ -6,6 +6,7 @@ import { jobToEditForm, editFormToPayload, validateEditForm } from '../../../uti
 import toast from 'react-hot-toast';
 import ManagerThemeShell from '../../../Components/manager/dashboard/ManagerThemeShell';
 import { useControlCentreTheme, THEMES } from '../../../Components/manager/dashboard/controlCentreTheme';
+import { canDownloadContacts } from '../../../Components/manager/dashboard/managerConsole';
 import JobRail from '../../../Components/manager/job/JobRail';
 import JobSourcing from '../../../Components/manager/job/JobSourcing';
 import JobScorecards from '../../../Components/manager/job/JobScorecards';
@@ -75,6 +76,9 @@ const ManagerJobDetailPage = () => {
   const [sourcingMode, setSourcingMode] = useState(location.state?.startSourcing || null);
   const [editForm, setEditForm] = useState(null); // non-null while the edit drawer is open
   const [editSaving, setEditSaving] = useState(false);
+  // Only some managers get the contact sheet download (the endpoint checks too).
+  const showContactsDownload = useMemo(() => canDownloadContacts(), []);
+  const [downloadingContacts, setDownloadingContacts] = useState(false);
 
   // Just created (the create flows navigate here with state.justCreated): Zeus
   // starts sourcing after a countdown unless the manager edits or cancels.
@@ -284,6 +288,33 @@ const ManagerJobDetailPage = () => {
   };
   const herePath = location.pathname;
 
+  // Email, phone and LinkedIn of every sourced candidate, as an Excel sheet.
+  const downloadContacts = async () => {
+    setDownloadingContacts(true);
+    try {
+      const response = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/manager/resumes/job/${jobId}/contacts`, {
+        headers: { Authorization: `Bearer ${authToken()}` },
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || 'Could not download the contact details');
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      // en-CA formats the local date as YYYY-MM-DD.
+      link.download = `${title.replace(/[\\/:*?"<>|]+/g, ' ').trim()} - contact details - ${new Date().toLocaleDateString('en-CA')}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setDownloadingContacts(false);
+    }
+  };
+
   const btnOutline = (accent) => ({
     height: 42, padding: '0 16px', borderRadius: 10, border: `1px solid ${accent ? t.accent : t.line}`, background: t.panel,
     color: accent ? t.accent : t.text, fontWeight: 600, fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 8,
@@ -379,6 +410,11 @@ const ManagerJobDetailPage = () => {
               <button type="button" className="zcc-btn" onClick={() => setSourcingMode('confirm')} style={btnOutline(false)} title="Source matching candidates from ZepDB and add them to this job">
                 ⟲ {sourced ? 'Re-run sourcing from ZepDB' : 'Run sourcing from ZepDB'}
               </button>
+              {showContactsDownload && (
+                <button type="button" className="zcc-btn" onClick={downloadContacts} disabled={downloadingContacts} style={{ ...btnOutline(false), opacity: downloadingContacts ? 0.6 : 1 }} title="Download the email, phone number and LinkedIn URL of every sourced candidate as an Excel sheet">
+                  ⤓ {downloadingContacts ? 'Preparing…' : 'Download contact details'}
+                </button>
+              )}
               <button type="button" className="zcc-btn" onClick={() => navigate(candidatesPath, { state: { from: `${consoleBase}/jobs/${jobId}` } })} style={{ ...btnOutline(false), background: t.accent, color: t.onAccent, border: `1px solid ${t.accent}` }}>
                 {sourced} candidate{sourced === 1 ? '' : 's'} →
               </button>

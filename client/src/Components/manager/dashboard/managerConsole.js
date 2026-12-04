@@ -73,6 +73,14 @@ export const signedInEmail = () => {
   }
 };
 
+// Only these managers can download a job's sourced contact details, for now.
+// Like the lists above this only hides the button; the export endpoint
+// (GET /api/manager/resumes/job/:jobId/contacts) enforces it.
+const CONTACT_EXPORT_EMAILS = ['reenasumera@zepul.com', 'manager@gmail.com'];
+
+export const canDownloadContacts = () =>
+  CONTACT_EXPORT_EMAILS.includes(String(signedInEmail() || '').trim().toLowerCase());
+
 /**
  * Everything the console's top navigation needs about the signed-in manager:
  * the sections they get, where their pages live, and how to label them.

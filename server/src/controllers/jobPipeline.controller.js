@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import XLSX from "xlsx";
 import Resume from "../models/resume.model.js";
 import ResumeData from "../models/resumeData.model.js";
 import { Job } from "../models/job.model.js";
@@ -9,7 +10,8 @@ import { buildMailer } from "../services/email.service.js";
 
 /**
  * The manager's hands-on steps on a job page: choosing who Zeus reaches out to,
- * revealing a shortlisted candidate's phone number, and emailing the prep brief.
+ * revealing a shortlisted candidate's phone number, emailing the prep brief, and
+ * downloading the contact details found while sourcing.
  */
 
 const AT_CLIENT = ["shortlisted", "offered", "hired"];
@@ -158,5 +160,122 @@ export const emailBlueprint = async (req, res) => {
   } catch (err) {
     console.error("emailBlueprint error:", err);
     return res.status(500).json({ message: "Could not email the prep brief." });
+  }
+};
+
+// Managers who may download a job's sourced contact details, for now. The
+// client keeps a copy of this list to show the button (managerConsole.js);
+// this is the check that counts.
+const CONTACT_EXPORT_EMAILS = ["reenasumera@zepul.com", "manager@gmail.com"];
+
+const canExportContacts = (user) =>
+  CONTACT_EXPORT_EMAILS.includes(String(user?.email || "").trim().toLowerCase());
+
+// Every value becomes a string: SheetJS reads an array or object as a formula
+// or a raw cell, and lean() documents aren't cast to the schema's types.
+const text = (v) => (v == null ? "" : String(v).trim());
+
+// Phones are stored as digits with the dialling code apart: "+91 9876543210".
+const formatPhone = (phone, countryCode) => {
+  const digits = text(phone).replace(/\D/g, "");
+  if (!digits) return "";
+  const cc = text(countryCode || "91").replace(/\D/g, "");
+  return cc ? `+${cc} ${digits}` : digits;
+};
+
+// Link target for a profile URL saved with or without its scheme. Anything
+// that doesn't parse as a web address gets no link.
+const webLink = (url) => {
+  const s = text(url);
+  if (!s) return null;
+  try {
+    return new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`).href;
+  } catch {
+    return null;
+  }
+};
+
+const CONTACT_COLUMNS = [
+  { header: "Name", key: "name", width: 28 },
+  { header: "Current role", key: "role", width: 36 },
+  { header: "Email", key: "email", width: 34 },
+  { header: "Phone", key: "phone", width: 18 },
+  { header: "LinkedIn URL", key: "linkedin", width: 48 },
+  { header: "Added on", key: "addedOn", width: 14 },
+];
+
+/** One "Contacts" sheet with filters on the header row and clickable LinkedIn URLs. */
+const contactsWorkbook = (rows) => {
+  const sheet = XLSX.utils.aoa_to_sheet(
+    [CONTACT_COLUMNS.map((c) => c.header), ...rows.map((r) => CONTACT_COLUMNS.map((c) => r[c.key] || null))],
+    { dateNF: "dd mmm yyyy" }
+  );
+  const linkColumn = CONTACT_COLUMNS.findIndex((c) => c.key === "linkedin");
+  rows.forEach((r, i) => {
+    const target = webLink(r.linkedin);
+    if (target) sheet[XLSX.utils.encode_cell({ r: i + 1, c: linkColumn })].l = { Target: target };
+  });
+  sheet["!cols"] = CONTACT_COLUMNS.map((c) => ({ wch: c.width }));
+  sheet["!autofilter"] = { ref: sheet["!ref"] };
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, sheet, "Contacts");
+  return XLSX.write(book, { type: "buffer", bookType: "xlsx", bookSST: true });
+};
+
+// @desc   The email, phone and LinkedIn URL of every candidate sourced for the
+//         job, as an Excel sheet. Only for CONTACT_EXPORT_EMAILS for now.
+// @route  GET /api/manager/resumes/job/:jobId/contacts
+export const exportSourcedContacts = async (req, res) => {
+  try {
+    if (!canExportContacts(req.user)) {
+      return res.status(403).json({ message: "Downloading contact details isn't available on your account." });
+    }
+    const { jobId } = req.params;
+    if (!mongoose.isValidObjectId(jobId)) return res.status(400).json({ message: "Invalid job id." });
+    const job = await Job.findById(jobId).select("managerId").lean();
+    if (!job) return res.status(404).json({ message: "Job not found." });
+
+    // The candidates the job's candidate list shows this manager: every one on
+    // their own job, only the ones they put forward on anyone else's.
+    const query = { jobId: job._id, resumeDataId: { $ne: null } };
+    if (!ownsJob(req, job)) query.$or = [{ "submittedBy.userId": req.id }, { managerId: req.id }];
+
+    const resumes = await Resume.find(query)
+      .select("name title email phone countryCode resumeDataId createdAt")
+      .sort({ createdAt: -1 })
+      .lean();
+    // Profiles that came from sourcing (DataVertex), not from the uploaded-resume pool.
+    const profiles = await ResumeData.find({ _id: { $in: resumes.map((r) => r.resumeDataId) }, source: "vertex" })
+      .select("name role emailId phone countryCode linkedinUrl")
+      .lean();
+    const profileById = new Map(profiles.map((p) => [String(p._id), p]));
+
+    const rows = [];
+    const seen = new Set();
+    for (const r of resumes) {
+      const id = String(r.resumeDataId);
+      const p = profileById.get(id);
+      if (!p || seen.has(id)) continue;
+      seen.add(id);
+      // The job's own record first (it holds a number the candidate confirmed),
+      // then what sourcing found, as revealPhone does.
+      rows.push({
+        name: text(r.name) || text(p.name),
+        role: text(p.role) || text(r.title),
+        email: text(r.email) || text(p.emailId),
+        phone: formatPhone(r.phone, r.countryCode) || formatPhone(p.phone, p.countryCode),
+        linkedin: text(p.linkedinUrl),
+        addedOn: r.createdAt,
+      });
+    }
+    if (!rows.length) return res.status(404).json({ message: "No sourced candidates on this job yet." });
+
+    console.info(`[contacts export] manager=${req.id} job=${job._id} rows=${rows.length}`);
+    res.set("Cache-Control", "no-store");
+    res.attachment("contact-details.xlsx");
+    return res.send(contactsWorkbook(rows));
+  } catch (err) {
+    console.error("exportSourcedContacts error:", err);
+    return res.status(500).json({ message: "Could not prepare the contact details." });
   }
 };
