@@ -260,6 +260,7 @@ export const sourceCandidatesForJob = async (req, res) => {
         let noContact = 0; // profiles skipped for having neither an email nor a phone
         let scoreFailures = 0;
         let outOfCredits = false;
+        let searchError = null; // a later search failed; the run finishes with what it has
         let budgetReached = false;
         let stoppedEarly = false;
         const tiers = run.tiers;
@@ -416,7 +417,7 @@ export const sourceCandidatesForJob = async (req, res) => {
         // search page (a JD search 2 credits, a later page 1); Coresignal
         // searches are free. A search that returns nothing isn't charged.
         const nextSearch = async () => {
-            while (!aborted && !outOfCredits && pages < provider.maxPages) {
+            while (!aborted && !outOfCredits && !searchError && pages < provider.maxPages) {
                 const more = Boolean(paging) && paging.hasMore;
                 if (!more && tierIndex + 1 >= tiers.length) return false;
                 if (spendable() < (more ? provider.costs.page : provider.costs.search)) {
@@ -433,9 +434,17 @@ export const sourceCandidatesForJob = async (req, res) => {
                     }
                     paging = result.paging;
                 } catch (e) {
+                    const haveSome = pool.length || stored.length || queue.length || weakQueue.length;
                     // Out of credits mid-run: keep what's been paid for.
-                    if (isCreditError(e) && (pool.length || stored.length || queue.length || weakQueue.length)) {
+                    if (isCreditError(e) && haveSome) {
                         outOfCredits = true;
+                        return false;
+                    }
+                    // A later search failing doesn't undo the candidates already
+                    // found (and paid for): stop searching and finish with them.
+                    if (haveSome) {
+                        console.error("Sourcing search failed mid-run:", e.message);
+                        searchError = String(e.message || e).slice(0, 300);
                         return false;
                     }
                     throw e;
@@ -626,6 +635,7 @@ export const sourceCandidatesForJob = async (req, res) => {
         await recordRun(aborted ? "aborted" : outOfCredits ? "out_of_credits" : "completed", {
             strong: strong.length,
             partial: below.length,
+            ...(searchError ? { error: `Search stopped early: ${searchError}` } : {}),
         });
 
         if (aborted) return;

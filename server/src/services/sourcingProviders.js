@@ -137,8 +137,15 @@ const coresignal = {
             async firstPage(tier) {
                 return page(await cs.searchEmployees(tier.query, { ctx }), tier.query);
             },
+            // A later page Coresignal refuses ends this tier; the run moves on to the next one.
             async nextPage(paging) {
-                return page(await cs.searchEmployees(paging.query, { after: paging.after, ctx }), paging.query);
+                try {
+                    return page(await cs.searchEmployees(paging.query, { after: paging.after, ctx }), paging.query);
+                } catch (e) {
+                    if (e.status !== 400 && e.status !== 422) throw e;
+                    console.warn(`Coresignal paging stopped (${e.message}); cursor ${paging.after}`);
+                    return { profiles: [], creditsUsed: 0, paging: { ...paging, hasMore: false } };
+                }
             },
             // Matched to stored profiles, and remembered as having no email, by Coresignal id.
             hitKey: (hit) => `cs:${hit.id}`,
