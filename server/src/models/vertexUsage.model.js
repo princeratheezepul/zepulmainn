@@ -3,16 +3,21 @@ import mongoose from "mongoose";
 const { ObjectId } = mongoose.Schema.Types;
 
 /**
- * DataVertex credit log: one document per paid-endpoint call (search or lookup),
- * whether it cost anything or not, written by services/vertex.service.js. Says
- * what was asked, what it cost, who asked, for which job, and from which server
- * and API key. The admin DataVertex dashboard reads it.
+ * Sourcing credit log: one document per paid-endpoint call (search or lookup),
+ * whether it cost anything or not, written by services/vertex.service.js and
+ * services/coresignal.service.js. Says what was asked, what it cost, who asked,
+ * for which job, and from which server and API key. The admin DataVertex
+ * dashboard reads it (DataVertex rows only unless asked for another provider).
  */
 const VertexUsageSchema = new mongoose.Schema({
     at: { type: Date, default: Date.now },
-    // search: JD search page 1 (2 credits); search_page: a later page (1);
+    // Who was paid. Rows written before Coresignal was added have none: DataVertex.
+    provider: { type: String, enum: ["vertex", "coresignal"], default: "vertex" },
+    // DataVertex: search: JD search page 1 (2 credits); search_page: a later page (1);
     // contact_lookup: email + phone during sourcing (3 + 6, each only when found);
     // profile_lookup: detailed profile (1); phone_lookup: phone reveal on a shortlist (6).
+    // Coresignal: search / search_page: free ID searches; contact_lookup: email
+    // (10, only when found); profile_lookup: Core profile collect (10).
     op: {
         type: String,
         enum: ["search", "search_page", "contact_lookup", "profile_lookup", "phone_lookup"],
@@ -60,13 +65,15 @@ VertexUsageSchema.index({ jobId: 1, at: -1 });
 VertexUsageSchema.index({ "user.id": 1, at: -1 });
 
 /**
- * DataVertex balance readings (GET /account, which is free), kept whenever the
- * balance changes. The first one is the baseline the dashboard reconciles the
- * credit log against: anything DataVertex charged that the log doesn't hold was
- * spent somewhere that doesn't log.
+ * Balance readings (DataVertex GET /account, Coresignal's x-credits-remaining
+ * header on a free search), kept whenever the balance changes. The first one
+ * per key is the baseline the dashboard reconciles the credit log against:
+ * anything the provider charged that the log doesn't hold was spent somewhere
+ * that doesn't log.
  */
 const VertexBalanceSchema = new mongoose.Schema({
     at: { type: Date, default: Date.now },
+    provider: { type: String, enum: ["vertex", "coresignal"], default: "vertex" },
     remaining: Number,
     purchased: Number,
     keyId: String,

@@ -1,6 +1,6 @@
 import express from "express";
 import { processZepDBQuery, getZepDBStats, matchJobWithZepDB, scoreCandidateForJob } from "../controllers/zepdb.controller.js";
-import { getSourcingEstimate, sourceCandidatesForJob } from "../controllers/vertex.controller.js";
+import { getSourcingEstimate, sourceCandidatesForJob } from "../controllers/sourcing.controller.js";
 import { verifyRecruiterJWT } from "../middleware/recruiter.auth.middleware.js";
 import { openAILimiter } from "../middleware/rateLimiters.js";
 

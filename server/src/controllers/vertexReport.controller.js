@@ -1,7 +1,8 @@
 /**
  * The DataVertex usage report (admin dashboard "Usage report" tab and its PDF)
  * and the credit purchases it measures against. The shaping lives in
- * services/vertexReport.service.js; this file only reads.
+ * services/vertexReport.service.js; this file only reads. Coresignal runs and
+ * calls are left out: their credits are a different currency.
  *
  * GET    /api/admin/vertex-usage/report?purchaseId= | from=&to=  &tz=
  * GET    /api/admin/vertex-usage/purchases
@@ -34,11 +35,15 @@ const fail = (res, status, message) => res.status(status).json({ success: false,
 
 const hasText = (field) => ({ $gt: [{ $strLenCP: { $toString: { $ifNull: [field, ""] } } }, 0] });
 
-/** Sourcing runs with their job id, oldest first. */
+// Runs and log rows recorded before providers were tracked have none: DataVertex.
+const DV_RUN = { "sourcingRuns.provider": { $ne: "coresignal" } };
+const DV_LOG = { provider: { $ne: "coresignal" } };
+
+/** DataVertex sourcing runs with their job id, oldest first. */
 const runsBetween = (from, to, limit = MAX_RUNS) => Job.aggregate([
     { $match: { "sourcingRuns.0": { $exists: true } } },
     { $unwind: "$sourcingRuns" },
-    { $match: { "sourcingRuns.at": { $lte: to, ...(from ? { $gte: from } : {}) } } },
+    { $match: { "sourcingRuns.at": { $lte: to, ...(from ? { $gte: from } : {}) }, ...DV_RUN } },
     { $sort: { "sourcingRuns.at": 1 } },
     { $limit: limit },
     { $replaceRoot: { newRoot: { $mergeObjects: ["$sourcingRuns", { jobId: "$_id" }] } } },
@@ -106,11 +111,11 @@ export const getVertexReport = async (req, res) => {
         const range = { from, to, zone, toIsNow };
 
         const runIds = runs.map((r) => r.runId).filter(Boolean);
-        const periodMatch = { at: { $gte: from, $lte: to } };
+        const periodMatch = { at: { $gte: from, $lte: to }, ...DV_LOG };
         const [prev] = await Job.aggregate([
             { $match: { "sourcingRuns.at": { $lt: from } } },
             { $unwind: "$sourcingRuns" },
-            { $match: { "sourcingRuns.at": { $lt: from } } },
+            { $match: { "sourcingRuns.at": { $lt: from }, ...DV_RUN } },
             { $sort: { "sourcingRuns.at": -1 } },
             { $limit: 1 },
             { $project: { _id: 0, at: "$sourcingRuns.at" } },
@@ -160,16 +165,16 @@ export const getVertexReport = async (req, res) => {
                     sumOf(Job.aggregate([
                         { $match: { "sourcingRuns.at": { $lt: from } } },
                         { $unwind: "$sourcingRuns" },
-                        { $match: { "sourcingRuns.at": { $lt: from } } },
+                        { $match: { "sourcingRuns.at": { $lt: from }, ...DV_RUN } },
                         { $group: { _id: null, credits: { $sum: "$sourcingRuns.creditsUsed" } } },
                     ])),
                     sumOf(VertexUsage.aggregate([
-                        { $match: { at: { $lt: from }, op: "phone_lookup" } },
+                        { $match: { at: { $lt: from }, op: "phone_lookup", ...DV_LOG } },
                         { $group: { _id: null, credits: { $sum: "$credits" } } },
                     ])),
                 ])
                 : [{}, {}],
-            VertexUsage.findOne().sort({ at: 1 }).select("at").lean(),
+            VertexUsage.findOne(DV_LOG).sort({ at: 1 }).select("at").lean(),
             Job.find({ _id: { $in: [...new Set(runs.map((r) => String(r.jobId)))] } }).select("jobtitle company managerId").lean(),
         ]);
 

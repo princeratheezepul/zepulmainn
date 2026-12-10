@@ -158,7 +158,7 @@ const ManagerJobDetailPage = () => {
   }, [location.state?.startSourcing]);
 
   const notEnoughCredits = estimate && estimate.enoughCredits === false;
-  // A server that may not spend DataVertex credits (a local one) would refuse the search.
+  // A server that may not spend sourcing credits (a local one) would refuse the search.
   const spendOff = estimate && estimate.spendAllowed === false;
   const cantAutoStart = notEnoughCredits || spendOff;
   const paused = Boolean(editForm) || Boolean(sourcingMode) || cantAutoStart || loading;
@@ -432,7 +432,7 @@ const ManagerJobDetailPage = () => {
                 <b>{justCreated === 'chat' || justCreated === 'voice' ? 'Job created from your conversation.' : 'Job created.'}</b>{' '}
                 <span style={{ color: t.muted }}>
                   {spendOff
-                    ? "Sourcing can't spend DataVertex credits on this server, so it won't start automatically."
+                    ? `Sourcing can't spend ${estimate.providerLabel || 'sourcing'} credits on this server, so it won't start automatically.`
                     : notEnoughCredits
                     ? `Not enough sourcing credits to start automatically (${estimate.creditsRemaining ?? 0} left).`
                     : `No changes? Zeus starts sourcing from ZepDB automatically${estimate?.typicalCredits
