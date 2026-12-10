@@ -1,5 +1,8 @@
 import {loginAdmin,registerAdmin,getAdminInfo,logoutAdmin,getManagerByAdmin, assignedCompany, removeManagerFromCompany, toggleJobStatusByAdmin, createCompany,getCompany,updatecompany, getRecruiterByAdmin, getJobsByAdmin, getCompanyByAdmin, createJobByAdmin, assignRecruitersByAdmin, forgotpassword,resetpassword,updatePassword, updatejobByAdmin, deletejob,getUniqueCandidates,getDetailsCandidate,updateNote, getAdminProfile, updateAdminProfile, getUserCounts, getUsersByAdmin,refreshAccessToken, deleteUserByAdmin, toggleUserStatusByAdmin, getJobsByAdminForDashboard, updateJobByAdminForDashboard, getJobByIdForAdminDashboard, assignRecruitersToJobByAdminDashboard, getCandidatesForJobByAdminDashboard, getResumesByJobForAdmin, updateResumeStatusByAdmin, updateResumeNoteByAdmin, getJobStatisticsForAdmin} from '../controllers/admin.controller.js';
 
+import { getVertexOverview, getVertexRuns, getVertexCalls, exportVertexCalls } from '../controllers/vertexUsage.controller.js';
+import { getVertexReport, listVertexPurchases, addVertexPurchase, updateVertexPurchase, deleteVertexPurchase } from '../controllers/vertexReport.controller.js';
+
 import Router from 'express';
 import { verifyJWT } from '../middleware/admin.auth.middleware.js';
 import { adminInviteGuard } from '../middleware/adminInviteGuard.js';
@@ -70,6 +73,15 @@ router.route("/resumes/:resumeId/note").patch(verifyJWT, updateResumeNoteByAdmin
 
 // Admin Job Statistics route
 router.route("/job/:jobId/statistics").get(verifyJWT, getJobStatisticsForAdmin);
+
+// DataVertex credit usage (admin dashboard)
+router.get("/vertex-usage/overview", verifyJWT, getVertexOverview);
+router.get("/vertex-usage/runs", verifyJWT, getVertexRuns);
+router.get("/vertex-usage/calls", verifyJWT, getVertexCalls);
+router.get("/vertex-usage/calls.csv", verifyJWT, exportVertexCalls);
+router.get("/vertex-usage/report", verifyJWT, getVertexReport);
+router.route("/vertex-usage/purchases").get(verifyJWT, listVertexPurchases).post(verifyJWT, addVertexPurchase);
+router.route("/vertex-usage/purchases/:id").patch(verifyJWT, updateVertexPurchase).delete(verifyJWT, deleteVertexPurchase);
 
 // Place the parameterized route at the end
 router.route("/:adminId").get(verifyJWT,getAdminInfo);

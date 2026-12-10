@@ -68,6 +68,18 @@ const JobSchema = new mongoose.Schema(
       contactFirst: { type: Boolean, default: false },
       pages: { type: Number, default: 0 },        // search pages fetched
       noContact: { type: Number, default: 0 },    // skipped: no email or phone found
+      // Links the run to its DataVertex calls in the credit log (VertexUsage.runId).
+      runId: String,
+      startedAt: Date,
+      // completed | aborted (the page was closed) | out_of_credits | failed.
+      // Runs recorded before this field existed were all completed or aborted.
+      outcome: { type: String, enum: ['completed', 'aborted', 'out_of_credits', 'failed'] },
+      error: String,                              // why a failed run stopped
+      startedBy: {
+        id: { type: mongoose.Schema.Types.ObjectId, default: null },
+        role: String,                             // manager | recruiter
+        name: String,
+      },
     }],
 
     // Zeus job intake brief: the structured fields captured by the AI intake
@@ -264,5 +276,8 @@ const JobSchema = new mongoose.Schema(
 
   { timestamps: true }
 );
+
+// The admin DataVertex dashboard finds a run's record from its credit-log runId.
+JobSchema.index({ "sourcingRuns.runId": 1 }, { sparse: true });
 
 export const Job = mongoose.model("Job", JobSchema);

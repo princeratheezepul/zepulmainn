@@ -158,7 +158,10 @@ const ManagerJobDetailPage = () => {
   }, [location.state?.startSourcing]);
 
   const notEnoughCredits = estimate && estimate.enoughCredits === false;
-  const paused = Boolean(editForm) || Boolean(sourcingMode) || notEnoughCredits || loading;
+  // A server that may not spend DataVertex credits (a local one) would refuse the search.
+  const spendOff = estimate && estimate.spendAllowed === false;
+  const cantAutoStart = notEnoughCredits || spendOff;
+  const paused = Boolean(editForm) || Boolean(sourcingMode) || cantAutoStart || loading;
 
   useEffect(() => {
     if (countdown == null || paused) return undefined;
@@ -428,14 +431,16 @@ const ManagerJobDetailPage = () => {
               <span style={{ fontSize: 14.5, flex: '1 1 320px' }}>
                 <b>{justCreated === 'chat' || justCreated === 'voice' ? 'Job created from your conversation.' : 'Job created.'}</b>{' '}
                 <span style={{ color: t.muted }}>
-                  {notEnoughCredits
+                  {spendOff
+                    ? "Sourcing can't spend DataVertex credits on this server, so it won't start automatically."
+                    : notEnoughCredits
                     ? `Not enough sourcing credits to start automatically (${estimate.creditsRemaining ?? 0} left).`
                     : `No changes? Zeus starts sourcing from ZepDB automatically${estimate?.typicalCredits
                         ? `, usually using about ${estimate.typicalCredits} credits (max ${estimate.maxCredits})`
                         : estimate?.maxCredits ? `, using up to ${estimate.maxCredits} credits` : ''}.`}
                 </span>
               </span>
-              {!notEnoughCredits && (
+              {!cantAutoStart && (
                 <span style={{ ...MONO, fontSize: 13, color: t.accent }}>
                   {paused ? 'paused' : `auto-start in ${mm}:${ss}`}
                 </span>
@@ -443,7 +448,7 @@ const ManagerJobDetailPage = () => {
               <button type="button" className="zcc-btn" onClick={clearJustCreated} style={{ height: 36, padding: '0 12px', borderRadius: 9, background: 'transparent', color: t.muted, fontSize: 13.5 }}>
                 Not now
               </button>
-              {!notEnoughCredits && (
+              {!cantAutoStart && (
                 <button type="button" className="zcc-btn" onClick={startNow} style={{ height: 36, padding: '0 14px', borderRadius: 9, background: t.accent, color: t.onAccent, fontWeight: 600, fontSize: 13.5 }}>
                   Start now
                 </button>

@@ -333,6 +333,9 @@ const ResumeSchema = new mongoose.Schema(
     isRejected: { type: Boolean, default: false },
     feedback: { type: String, default: '' },
     rejectFeedback: { type: String, default: '' },
+    // When the candidate was emailed that they weren't selected; set once, so
+    // they are never told twice.
+    rejectionEmailSentAt: { type: Date, default: null },
     requestAnotherRound: { type: Boolean, default: false },
     referredToManager: { type: Boolean, default: false },
 

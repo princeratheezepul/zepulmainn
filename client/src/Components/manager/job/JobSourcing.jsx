@@ -6,6 +6,12 @@ const DAY = 86400000;
 // The confirmation link a candidate gets expires after 24 hours (see
 // requestRoleConfirmation on the server).
 const LINK_TTL = DAY;
+// How a search that didn't finish normally ended (sourcingRuns[].outcome).
+const RUN_ENDING = {
+  aborted: 'stopped when the page closed',
+  out_of_credits: 'ran out of credits',
+  failed: 'stopped by an error',
+};
 
 const stamp = (value) => {
   if (!value) return '';
@@ -102,7 +108,7 @@ const JobSourcing = ({ t, job, title, resumes, onBack, onRunSearch, onOpenCandid
           {runs.map((s, i) => {
             const found = Number(s.found) || 0;
             const pct = (n) => (found ? `${Math.min(100, (n / found) * 100).toFixed(1)}%` : '0%');
-            const when = [stamp(s.at), s.auto ? 'started automatically' : null, s.widened ? 'Zeus widened the search' : null].filter(Boolean).join(' · ');
+            const when = [stamp(s.at), s.auto ? 'started automatically' : null, s.widened ? 'Zeus widened the search' : null, RUN_ENDING[s.outcome]].filter(Boolean).join(' · ');
             return (
               <div key={`${s.at}-${i}`} className="zjs-run" style={{ background: t.panel2 }}>
                 <span style={{ width: 30, height: 30, borderRadius: 8, background: t.accentSoft, color: t.accent, display: 'flex', alignItems: 'center', justifyContent: 'center', ...MONO, fontSize: 12 }}>

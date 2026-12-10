@@ -6,6 +6,7 @@ import { Job } from "../models/job.model.js";
 import { canAccessResume } from "../utils/resourceAccess.js";
 import { requestRoleConfirmation } from "./resume.controller.js";
 import { lookupPhone } from "../services/vertex.service.js";
+import { actorOf, SPEND_DISABLED } from "../services/vertexUsage.service.js";
 import { buildMailer } from "../services/email.service.js";
 
 /**
@@ -92,11 +93,19 @@ export const revealPhone = async (req, res) => {
 
     if (!profile?.linkedinUrl) return reply(null, null, "none");
 
-    // Phone reveal: 6 credits, charged only when a number is found.
+    // Phone reveal: 6 credits, charged only when a number is found. Logged to
+    // the DataVertex credit log against this candidate, job and manager.
     let found = null;
     try {
-      ({ phone: found } = await lookupPhone(profile.linkedinUrl));
+      ({ phone: found } = await lookupPhone(profile.linkedinUrl, {
+        feature: "reveal_phone",
+        jobId: resume.jobId,
+        resumeId: resume._id,
+        user: actorOf(req),
+        licensePartnerId: profile.licensePartnerId,
+      }));
     } catch (e) {
+      if (e.code === SPEND_DISABLED) return res.status(503).json({ message: e.message });
       console.error(`[revealPhone] Vertex lookup failed for resume ${resume._id}:`, e.message);
       return res.status(502).json({ message: "Couldn't reach the sourcing provider to fetch the phone number." });
     }

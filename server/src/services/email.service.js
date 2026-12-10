@@ -144,6 +144,44 @@ export const sendShortlistEmail = async ({ to, candidateName, jobTitle, company,
   });
 };
 
+// Names imported in capitals ("MOHANKUMAR G N") read as shouting in a greeting;
+// mixed-case names are left as they are.
+const greetingName = (n) => {
+  const s = String(n || "").trim();
+  return s && s === s.toUpperCase() ? s.toLowerCase().replace(/\b\p{L}/gu, (c) => c.toUpperCase()) : s;
+};
+
+// Sent when the manager marks a candidate "Not a fit" and chooses to tell them.
+// It gives no reason, and names the customer only when the job has a real one.
+export const sendRejectionEmail = async ({ to, candidateName, jobTitle, company }) => {
+  const transporter = buildMailer();
+
+  const name = greetingName(candidateName);
+  const role = String(jobTitle || "").trim();
+  const customer = String(company || "").trim();
+  const position = role
+    ? `the <strong>${escapeHtml(role)}</strong> position${customer ? ` at <strong>${escapeHtml(customer)}</strong>` : ""}`
+    : customer ? `the role at <strong>${escapeHtml(customer)}</strong>` : "this role";
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; line-height: 1.7; color: #1f2937;">
+      <p>${name ? `Hi ${escapeHtml(name)},` : "Hi there,"}</p>
+      <p>Thank you for your interest in ${position}, and for the time you've given us.</p>
+      <p>After careful review, we won't be moving forward with your profile for this role.</p>
+      <p>We'll keep your details on file and reach out if a role that better matches your experience comes up.</p>
+      <p>We wish you all the best in your search.</p>
+      <p style="margin-top: 24px;">Regards,<br/>Zeus<br/><a href="https://www.zepul.com" style="color: #2563eb; text-decoration: none;">www.zepul.com</a></p>
+    </div>
+  `;
+
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to,
+    subject: role ? `Update on your application – ${role}` : "Update on your application",
+    html,
+  });
+};
+
 export const sendMeetingCancelEmail = async ({
   to,
   jobTitle,

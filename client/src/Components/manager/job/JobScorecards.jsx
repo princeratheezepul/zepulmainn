@@ -5,6 +5,7 @@ import { interviewDone } from '../dashboard/zeusModel';
 import { AT_CLIENT, codingCounts, scoresOf, overallOf, firstName } from './candidateScores';
 import { generateScorecardPDF } from '../../../utils/pdfGenerator';
 import ResumeDetailsView from '../dashboard/ResumeDetailsView';
+import RejectDialog, { rejectionOutcome } from './RejectDialog';
 
 const MONO = { fontFamily: 'var(--zcc-mono)' };
 const RING = 2 * Math.PI * 40; // r = 40
@@ -47,6 +48,7 @@ const JobScorecards = ({ t, job, jobId, title, selectedId, onSelect, onBack, onC
   const coding = codingCounts(job);
   const [resumes, setResumes] = useState(null);
   const [busy, setBusy] = useState('');
+  const [rejecting, setRejecting] = useState(false);
   const [full, setFull] = useState(false);
   // The full report opens at its top, not at the scroll position of the card.
   useEffect(() => { if (full) window.scrollTo({ top: 0 }); }, [full]);
@@ -105,6 +107,30 @@ const JobScorecards = ({ t, job, jobId, title, selectedId, onSelect, onBack, onC
     }
   };
 
+  // "Not a fit", confirmed in RejectDialog, optionally emailing the candidate.
+  const reject = async (notify) => {
+    if (!current) return;
+    setBusy('rejected');
+    try {
+      const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/manager/resumes/${current._id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${authToken()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'rejected', notifyCandidate: notify }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Could not update the candidate');
+      const out = rejectionOutcome(data);
+      setResumes((list) => list.map((r) => (r._id === current._id ? { ...r, ...out.fields } : r)));
+      setRejecting(false);
+      toast.success(out.success);
+      if (out.error) toast.error(out.error);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusy('');
+    }
+  };
+
   const downloadPdf = async () => {
     if (!current) return;
     setBusy('pdf');
@@ -148,7 +174,7 @@ const JobScorecards = ({ t, job, jobId, title, selectedId, onSelect, onBack, onC
             <span style={{ ...btn, display: 'inline-flex', alignItems: 'center', color: t.muted }}>Not a fit</span>
           ) : (
             <>
-              <button type="button" className="zcc-btn" onClick={() => setStatus('rejected')} disabled={!!busy} style={{ ...btn, color: t.muted }}>Not a fit</button>
+              <button type="button" className="zcc-btn" onClick={() => setRejecting(true)} disabled={!!busy} style={{ ...btn, color: t.muted }}>Not a fit</button>
               <button type="button" className="zcc-btn" onClick={() => setStatus('shortlisted')} disabled={!!busy} style={{ ...btn, border: 0, background: t.accent, color: t.onAccent, fontWeight: 600, opacity: busy === 'shortlisted' ? 0.6 : 1 }}>
                 {busy === 'shortlisted' ? 'Shortlisting…' : `☆ Shortlist ${firstName(current.name)}`}
               </button>
@@ -156,6 +182,7 @@ const JobScorecards = ({ t, job, jobId, title, selectedId, onSelect, onBack, onC
           )}
         </span>
       )}
+      {current && <RejectDialog t={t} r={current} open={rejecting} busy={busy === 'rejected'} onCancel={() => setRejecting(false)} onConfirm={reject} />}
     </div>
   );
 

@@ -11,7 +11,20 @@
  *  - detailed profile (needed to score a candidate): 1 credit.
  * Sourcing looks up contact details first and only pays for, and scores, the
  * full profile of candidates who have an email or a phone number.
+ *
+ * Every search and lookup is written to the credit log (VertexUsage) with what
+ * it cost and the `ctx` its caller passes: { feature, runId, jobId, resumeId,
+ * user, licensePartnerId, auto }. Outside production those calls are refused
+ * unless the server is allowed to spend (see vertexUsage.service.js).
  */
+
+import {
+    vertexKey,
+    spendAllowed,
+    spendDisabledError,
+    recordUsage,
+    recordBalance,
+} from "./vertexUsage.service.js";
 
 const BASE_URL = "https://api.data-vertex.com/v1";
 
@@ -55,18 +68,52 @@ export const maxSourcingCredits = () => VERTEX_RUN_CREDIT_BUDGET;
 // `partial`: a lookup answers 200 with success:false when the person has none
 // of the requested data. That is a normal "not found" for lookups, so return
 // the body and let the caller read data.contacts[0].success.
-const call = async (path, { method = "GET", body, partial = false } = {}) => {
-    const apiKey = process.env.VERTEX_API_KEY || process.env.DATAVERTEX_API_KEY;
+// `op` marks a paid endpoint: the call is refused where spending is off, and
+// logged with `ctx`; `describe(data)` adds what came back (the log's `found`).
+const call = async (path, { method = "GET", body, partial = false, op, ctx, describe, timeoutMs } = {}) => {
+    const { key: apiKey } = vertexKey();
     if (!apiKey) throw new Error("Candidate sourcing is not configured.");
+    if (op && !spendAllowed()) throw spendDisabledError();
 
-    const res = await fetch(`${BASE_URL}${path}`, {
-        method,
-        headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
-        body: body ? JSON.stringify(body) : undefined,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (partial && res.ok && data.success === false && Array.isArray(data.data?.contacts)) return data;
-    if (!res.ok || data.success === false) {
+    const started = Date.now();
+    let res;
+    let data = {};
+    try {
+        res = await fetch(`${BASE_URL}${path}`, {
+            method,
+            headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+            body: body ? JSON.stringify(body) : undefined,
+            signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+        });
+        data = await res.json().catch(() => ({}));
+    } catch (e) {
+        if (op) await recordUsage({ op, ctx, ok: false, status: 0, error: e.message, durationMs: Date.now() - started });
+        throw e;
+    }
+
+    const notFound = partial && res.ok && data.success === false && Array.isArray(data.data?.contacts);
+    const ok = notFound || (res.ok && data.success !== false);
+    if (op) {
+        let found;
+        try {
+            found = ok && describe ? describe(data) : undefined;
+        } catch {
+            found = undefined;
+        }
+        await recordUsage({
+            op,
+            ctx,
+            ok,
+            status: res.status,
+            credits: data.credits?.used,
+            balanceAfter: data.credits?.remaining,
+            error: ok ? undefined : data.message || `HTTP ${res.status}`,
+            durationMs: Date.now() - started,
+            found,
+        });
+    }
+    if (notFound) return data;
+    if (!ok) {
         const err = new Error(data.message || `Sourcing request failed (${res.status})`);
         err.status = res.status;
         throw err;
@@ -74,10 +121,20 @@ const call = async (path, { method = "GET", body, partial = false } = {}) => {
     return data;
 };
 
-export const getCreditsRemaining = async () => {
-    const data = await call("/account");
-    return data.credits_remaining;
+/**
+ * The account balance (GET /account, free): { remaining, purchased } credits.
+ * Each reading is kept when it changes, so the dashboard can reconcile what
+ * DataVertex charged against the credit log.
+ */
+export const getAccount = async ({ timeoutMs } = {}) => {
+    const data = await call("/account", { timeoutMs });
+    const remaining = Number.isFinite(data.credits_remaining) ? data.credits_remaining : null;
+    const purchased = Number.isFinite(data.credits_purchased) ? data.credits_purchased : null;
+    await recordBalance({ remaining, purchased });
+    return { remaining, purchased, checkedAt: data.timestamp || new Date().toISOString() };
 };
+
+export const getCreditsRemaining = async () => (await getAccount()).remaining;
 
 const pageOf = (data) => ({
     profiles: data.data?.profiles || [],
@@ -105,35 +162,46 @@ const continuationOf = (criteria, data) => {
     return { criteria: next, includeSimilar: false };
 };
 
+// Profiles a search page returned, for the credit log.
+const searchFound = (data) => ({ profiles: data.data?.profiles?.length || 0 });
+
 /**
  * Search by job description (`jd_search`): DataVertex parses titles, location,
  * experience, major and industry out of the JD and merges them with `criteria`.
  * Falls back to plain structured criteria when no JD text is given. Returns the
  * first page plus what searchNextPage needs to fetch the following ones.
  */
-export const searchProfiles = async (criteria, jdText) => {
+export const searchProfiles = async (criteria, jdText, ctx) => {
     const body = { search_criteria: criteria, page_size: SEARCH_PAGE_SIZE, start: 1, include_similar_titles: true };
     if (jdText) body.jd_search = jdText;
-    const data = await call("/search", { method: "POST", body });
+    const data = await call("/search", { method: "POST", body, op: "search", ctx, describe: searchFound });
     return { ...pageOf(data), continuation: continuationOf(criteria, data) };
 };
 
 /** A later page of a search (`start` = 101, 201, ...): a standard search, 1 credit. */
-export const searchNextPage = async ({ criteria, includeSimilar }, start) => {
+export const searchNextPage = async ({ criteria, includeSimilar }, start, ctx) => {
     const body = { search_criteria: criteria, page_size: SEARCH_PAGE_SIZE, start };
     if (includeSimilar) body.include_similar_titles = true;
-    return pageOf(await call("/search", { method: "POST", body }));
+    return pageOf(await call("/search", { method: "POST", body, op: "search_page", ctx, describe: searchFound }));
 };
 
 /** How DataVertex identifies a search hit in a lookup. */
 export const identifierFor = (hit) =>
     hit.linkedin_url ? { linkedin_url: hit.linkedin_url } : { candidate_id: String(hit.id) };
 
-export const lookupProfile = async (hit) => {
+const firstContact = (data) => {
+    const contact = data.data?.contacts?.[0];
+    return contact?.success ? contact : null;
+};
+
+export const lookupProfile = async (hit, ctx) => {
     const data = await call("/lookup", {
         method: "POST",
         partial: true,
         body: { ...identifierFor(hit), reveal_detailed_person_enrichment: true },
+        op: "profile_lookup",
+        ctx,
+        describe: (d) => ({ profile: Boolean(firstContact(d)?.profile) }),
     });
     const contact = data.data?.contacts?.[0];
     return {
@@ -148,11 +216,17 @@ export const lookupProfile = async (hit) => {
  * .phone_number. Each is billed only when found: 3 credits for the email, 6
  * for the phone. `none` is true when DataVertex reported it has neither.
  */
-export const lookupContacts = async (identifier) => {
+export const lookupContacts = async (identifier, ctx) => {
     const data = await call("/lookup", {
         method: "POST",
         partial: true,
         body: { ...identifier, reveal_personal_email: true, reveal_phone: true },
+        op: "contact_lookup",
+        ctx,
+        describe: (d) => {
+            const { email, phone } = contactFromProfile(firstContact(d)?.profile);
+            return { email: Boolean(email), phone: Boolean(phone) };
+        },
     });
     const contact = data.data?.contacts?.[0];
     const creditsUsed = data.credits?.used || 0;
@@ -168,11 +242,14 @@ export const lookupContacts = async (identifier) => {
  * Mobile phone for a LinkedIn profile (`reveal_phone`). Returned at
  * data.contacts[0].profile.phone_number; 6 credits, billed only when one is found.
  */
-export const lookupPhone = async (linkedinUrl) => {
+export const lookupPhone = async (linkedinUrl, ctx) => {
     const data = await call("/lookup", {
         method: "POST",
         partial: true,
         body: { linkedin_url: linkedinUrl, reveal_phone: true },
+        op: "phone_lookup",
+        ctx,
+        describe: (d) => ({ phone: Boolean(contactFromProfile(firstContact(d)?.profile).phone) }),
     });
     const contact = data.data?.contacts?.[0];
     return {

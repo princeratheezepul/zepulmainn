@@ -5,6 +5,7 @@ import {
 } from '../../dashboard/dashboardUtils';
 import { interviewDone, interviewPercent } from '../dashboard/zeusModel';
 import ResumeDetailsView from '../dashboard/ResumeDetailsView';
+import RejectDialog, { rejectionOutcome } from './RejectDialog';
 
 const MONO = { fontFamily: 'var(--zcc-mono)' };
 const RING = 2 * Math.PI * 30; // r = 30
@@ -73,6 +74,7 @@ const JobCandidates = ({ t, jobId, title, selectedId, onSelect, onBack, onScorec
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState('cv');
   const [busy, setBusy] = useState('');
+  const [rejecting, setRejecting] = useState(false);
   const [full, setFull] = useState(false);
   // The full report opens at its top, not at the scroll position of the card.
   useEffect(() => { if (full) window.scrollTo({ top: 0 }); }, [full]);
@@ -125,6 +127,24 @@ const JobCandidates = ({ t, jobId, title, selectedId, onSelect, onBack, onScorec
       if (!res.ok) throw new Error(data.message || 'Could not update the candidate');
       patchLocal(current._id, body);
       toast.success(status === 'shortlisted' ? `${firstName(current.name)} shortlisted` : 'Marked as not a fit');
+    } catch (err) { toast.error(err.message); } finally { setBusy(''); }
+  };
+
+  // "Not a fit", confirmed in RejectDialog, optionally emailing the candidate.
+  const reject = async (notify) => {
+    setBusy('rejected');
+    try {
+      const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/manager/resumes/${current._id}`, {
+        method: 'PATCH', headers: { Authorization: `Bearer ${authToken()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'rejected', notifyCandidate: notify }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Could not update the candidate');
+      const out = rejectionOutcome(data);
+      patchLocal(current._id, out.fields);
+      setRejecting(false);
+      toast.success(out.success);
+      if (out.error) toast.error(out.error);
     } catch (err) { toast.error(err.message); } finally { setBusy(''); }
   };
 
@@ -263,17 +283,19 @@ const JobCandidates = ({ t, jobId, title, selectedId, onSelect, onBack, onScorec
             noteSaving={noteSaving}
             onSaveNote={saveNote}
             onStatus={setStatus}
+            onReject={() => setRejecting(true)}
             onInterview={sendInterview}
             onFull={() => setFull(true)}
             onScorecard={() => onScorecard(current._id)}
           />
+          <RejectDialog t={t} r={current} open={rejecting} busy={busy === 'rejected'} onCancel={() => setRejecting(false)} onConfirm={reject} />
         </div>
       )}
     </>
   );
 };
 
-const CandidateCard = ({ t, r, tone, btn, busy, showPartner, canInterview, note, setNote, noteSaving, onSaveNote, onStatus, onInterview, onFull, onScorecard }) => {
+const CandidateCard = ({ t, r, tone, btn, busy, showPartner, canInterview, note, setNote, noteSaving, onSaveNote, onStatus, onReject, onInterview, onFull, onScorecard }) => {
   const [label, tn] = stageOf(r);
   const test = codingTestOf(r);
   const coding = codingTestScore(r);
@@ -316,6 +338,7 @@ const CandidateCard = ({ t, r, tone, btn, busy, showPartner, canInterview, note,
             ['Coding test', codingLine],
             ['AI interview', done ? 'Done' : label.startsWith('Interview') ? label.replace('Interview ', '') : 'Not sent'],
             ...(showPartner ? [['Submitted by', partner || 'You']] : []),
+            ...(r.status === 'rejected' ? [['Rejection email', r.rejectionEmailSentAt ? `Sent ${new Date(r.rejectionEmailSentAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}` : 'Not sent']] : []),
           ].map(([k, v]) => (
             <div key={k} style={{ padding: '10px 12px', borderRadius: 10, background: t.panel2 }}>
               <span style={{ display: 'block', fontSize: 11.5, color: t.faint }}>{k}</span>
@@ -342,7 +365,7 @@ const CandidateCard = ({ t, r, tone, btn, busy, showPartner, canInterview, note,
           {!decided && (
             <>
               <button type="button" className="zcc-btn" onClick={() => onStatus('shortlisted')} disabled={!!busy} style={{ ...btn, color: t.ok, fontWeight: 600, opacity: busy === 'shortlisted' ? 0.6 : 1 }}>☆ Shortlist</button>
-              <button type="button" className="zcc-btn" onClick={() => onStatus('rejected')} disabled={!!busy} style={{ ...btn, color: t.muted, opacity: busy === 'rejected' ? 0.6 : 1 }}>Not a fit</button>
+              <button type="button" className="zcc-btn" onClick={onReject} disabled={!!busy} style={{ ...btn, color: t.muted, opacity: busy === 'rejected' ? 0.6 : 1 }}>Not a fit</button>
             </>
           )}
           <button type="button" className="zcc-btn" onClick={onFull} style={{ ...btn, marginLeft: 'auto' }}>Full report</button>

@@ -11,6 +11,7 @@ import {
   Building,
   Sparkles,
   Wallet,
+  Coins,
   BarChart3,
   Settings as SettingsIcon,
   Search,
@@ -25,6 +26,7 @@ import AdminPartners from '../../Components/admin/dashboard/AdminPartners.jsx';
 import AdminEmployers from '../../Components/admin/dashboard/AdminEmployers.jsx';
 import AdminAutomation from '../../Components/admin/dashboard/AdminAutomation.jsx';
 import AdminFinance from '../../Components/admin/dashboard/AdminFinance.jsx';
+import AdminVertexUsage from '../../Components/admin/dashboard/AdminVertexUsage.jsx';
 import AdminReports from '../../Components/admin/dashboard/AdminReports.jsx';
 import { useAdminPlatformData } from '../../Components/admin/dashboard/useAdminPlatformData';
 import { initialsOf } from '../../Components/dashboard/dashboardUtils';
@@ -58,6 +60,7 @@ const NAV = [
   { name: 'Employers', icon: Building },
   { name: 'AI & Automation', icon: Sparkles },
   { name: 'Finance', icon: Wallet },
+  { name: 'DataVertex Usage', icon: Coins },
   { name: 'Reports', icon: BarChart3 },
   { name: 'System Settings', icon: SettingsIcon, fullBleed: true },
 ];
@@ -107,6 +110,8 @@ const Admin = () => {
         return <AdminAutomation platform={platform} />;
       case 'Finance':
         return <AdminFinance platform={platform} />;
+      case 'DataVertex Usage':
+        return <AdminVertexUsage />;
       case 'Reports':
         return <AdminReports platform={platform} onNavigate={go} />;
       case 'System Settings':

@@ -15,7 +15,7 @@ import { canAccessResume } from "../utils/resourceAccess.js";
 import { STAGE_QUERIES } from "../utils/candidateStage.js";
 import { screenCvStrength, cutoffRejectionFields } from "../utils/cvStrength.js";
 import { latestInvitesByResume } from "../utils/interviewInvite.js";
-import { sendShortlistEmail } from "../services/email.service.js";
+import { sendShortlistEmail, sendRejectionEmail } from "../services/email.service.js";
 import CandidateConfirmation from "../models/candidateConfirmation.model.js";
 import { Company } from "../models/company.model.js";
 import { PLACEHOLDER_COMPANY_NAME } from "../utils/managerCompany.js";
@@ -118,6 +118,40 @@ export const requestRoleConfirmation = async (resume, job) => {
   } catch (err) {
     console.error(`[roleConfirmation] Failed for resume ${resume._id}:`, err.message);
     return { sent: false, reason: "Could not send the invite" };
+  }
+};
+
+// Tell a candidate the manager marked "Not a fit" that they weren't selected.
+// Sent at most once per resume (rejectionEmailSentAt). Resolves to
+// { sent: true, to, sentAt } or { sent: false, reason } and never throws, so a
+// failed email never undoes the status change.
+export const emailRejection = async (resume) => {
+  try {
+    if (resume.rejectionEmailSentAt) {
+      return { sent: false, reason: "A rejection email was already sent to this candidate." };
+    }
+    // ZepDB candidates keep their contact details on the ResumeData profile.
+    let email = resume.email;
+    if (!email && resume.resumeDataId) {
+      const profileId = resume.resumeDataId._id || resume.resumeDataId;
+      email = (await ResumeData.findById(profileId).select("emailId").lean())?.emailId || "";
+    }
+    if (!email) return { sent: false, reason: "This candidate has no email address on file." };
+
+    const job = await Job.findById(resume.jobId?._id || resume.jobId).select("jobtitle company companyId").lean();
+    await sendRejectionEmail({
+      to: email,
+      candidateName: resume.name,
+      jobTitle: job?.jobtitle,
+      company: await customerNameForJob(job),
+    });
+
+    const sentAt = new Date();
+    await Resume.updateOne({ _id: resume._id }, { rejectionEmailSentAt: sentAt });
+    return { sent: true, to: email, sentAt };
+  } catch (err) {
+    console.error(`[rejectionEmail] Failed for resume ${resume?._id}:`, err.message);
+    return { sent: false, reason: "The rejection email could not be sent." };
   }
 };
 
@@ -678,8 +712,9 @@ export const updateResumeStatus = async (req, res) => {
       return res.status(200).json({ message: 'Note updated successfully', resume: updatedResume });
     }
 
-    // Otherwise, handle status update as before
-    const { status, referredToManager, redFlagged } = req.body;
+    // Otherwise, handle status update as before. `notifyCandidate` with status
+    // "rejected" also emails the candidate that they weren't selected.
+    const { status, referredToManager, redFlagged, notifyCandidate } = req.body;
     const validStatuses = ['scheduled', 'screening', 'submitted', 'shortlisted', 'rejected'];
     if (status && !validStatuses.includes(status)) {
       return res.status(400).json({ message: 'Invalid status value' });
@@ -763,7 +798,18 @@ export const updateResumeStatus = async (req, res) => {
       }
     }
 
-    res.status(200).json({ message: 'Status updated successfully', resume: updatedResume });
+    // The status change stands whatever happens to the email; the client reports both.
+    let rejectionEmail;
+    if (status === 'rejected' && notifyCandidate === true) {
+      rejectionEmail = await emailRejection(updatedResume);
+      if (rejectionEmail.sent) updatedResume.rejectionEmailSentAt = rejectionEmail.sentAt;
+    }
+
+    res.status(200).json({
+      message: 'Status updated successfully',
+      resume: updatedResume,
+      ...(rejectionEmail ? { rejectionEmail } : {}),
+    });
   } catch (error) {
     console.error('Error updating resume status:', error);
     res.status(500).json({ message: 'Failed to update status', error: error.message });

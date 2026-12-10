@@ -1,8 +1,11 @@
+import { randomUUID } from "crypto";
+import mongoose from "mongoose";
 import ResumeData from "../models/resumeData.model.js";
 import Resume from "../models/resume.model.js";
 import { Job } from "../models/job.model.js";
 import VertexContactMiss from "../models/vertexContactMiss.model.js";
 import { zepDBAnalysisFor } from "./zepdb.controller.js";
+import { actorOf, spendAllowed, SPEND_DISABLED } from "../services/vertexUsage.service.js";
 import {
     VERTEX_SOURCE_LIMIT,
     VERTEX_MIN_SCORE,
@@ -57,13 +60,14 @@ const toCandidate = (doc, existing, relevance) => ({
 
 // What a search usually costs: the median spend of the most recent runs that
 // spent anything, rounded up to the nearest 10. Only contact-first runs count,
-// since they pay for contact details as they go. Null until there's enough history.
+// since they pay for contact details as they go, and runs an error cut short
+// don't. Null until there's enough history.
 const TYPICAL_RUNS = 20;
 const typicalSourcingCredits = async () => {
     const runs = await Job.aggregate([
         { $match: { "sourcingRuns.contactFirst": true } },
         { $unwind: "$sourcingRuns" },
-        { $match: { "sourcingRuns.contactFirst": true, "sourcingRuns.creditsUsed": { $gt: 0 } } },
+        { $match: { "sourcingRuns.contactFirst": true, "sourcingRuns.creditsUsed": { $gt: 0 }, "sourcingRuns.outcome": { $ne: "failed" } } },
         { $sort: { "sourcingRuns.at": -1 } },
         { $limit: TYPICAL_RUNS },
         { $project: { _id: 0, credits: "$sourcingRuns.creditsUsed" } },
@@ -103,6 +107,9 @@ export const getSourcingEstimate = async (req, res) => {
             candidateLimit: VERTEX_SOURCE_LIMIT,
             creditsRemaining,
             enoughCredits: creditsRemaining === null ? true : creditsRemaining >= maxCredits,
+            // False on a server that may not spend credits (a local one), so the
+            // page doesn't start a search that would be refused.
+            spendAllowed: spendAllowed(),
         },
     });
 };
@@ -134,15 +141,29 @@ const VERTEX_MIN_YIELD = 0.05;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isCreditError = (e) => (e?.status === 403 || e?.status === 402) && /credit/i.test(e?.message || "");
 
-const mapLimit = async (items, limit, fn) => {
+// Runs fn over items, `limit` at a time. When a call throws, no new item
+// starts (onError hears it at once); calls already in flight finish, then the
+// first error is thrown, so what they spent is counted before the run is recorded.
+const mapLimit = async (items, limit, fn, { onError } = {}) => {
     const out = new Array(items.length);
     let next = 0;
+    let failed = false;
+    let firstError;
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-        while (next < items.length) {
+        while (!failed && next < items.length) {
             const i = next++;
-            out[i] = await fn(items[i], i);
+            try {
+                out[i] = await fn(items[i], i);
+            } catch (e) {
+                if (!failed) {
+                    failed = true;
+                    firstError = e;
+                    onError?.(e);
+                }
+            }
         }
     }));
+    if (failed) throw firstError;
     return out;
 };
 
@@ -178,6 +199,11 @@ export const sourceCandidatesForJob = async (req, res) => {
     res.on("close", () => {
         if (!res.writableEnded) aborted = true;
     });
+    // Set once the run starts: records it on the job whatever the outcome, so
+    // what a run that fails part-way spent is still counted.
+    let recordRun = null;
+    // An error ends the run: lookups still queued must not spend after it.
+    let halted = false;
 
     try {
         const licensePartnerId = poolIdFor(req);
@@ -193,6 +219,14 @@ export const sourceCandidatesForJob = async (req, res) => {
             res.flushHeaders();
             streaming = true;
         }
+
+        // Every DataVertex call the run makes is logged with this context, so
+        // its credits can be traced to the run, the job and whoever started it.
+        const runId = randomUUID();
+        const startedAt = new Date();
+        const startedBy = actorOf(req);
+        const auto = req.query.auto === "1";
+        const ctx = { feature: "sourcing", runId, jobId: job._id, user: startedBy, licensePartnerId, auto };
 
         const jd = jdTextForJob(job);
         const target = VERTEX_SOURCE_LIMIT;
@@ -224,6 +258,40 @@ export const sourceCandidatesForJob = async (req, res) => {
         const spendable = () => budget - creditsUsed;
         const candidate = (doc, open = false) => ({ doc, score: relevanceScore(scorable(doc), job), open });
         const byPre = (x, y) => y.pre - x.pre;
+
+        // One record per run on the job (the Sourcing & outreach page reads
+        // them), whatever the outcome. Never fails the request.
+        let recorded = false;
+        recordRun = async (outcome, extra = {}) => {
+            if (recorded) return;
+            recorded = true;
+            await Job.updateOne({ _id: job._id }, {
+                $push: {
+                    sourcingRuns: {
+                        at: new Date(),
+                        startedAt,
+                        runId,
+                        outcome,
+                        startedBy: {
+                            id: mongoose.isValidObjectId(startedBy.id) ? startedBy.id : null,
+                            role: startedBy.role,
+                            name: startedBy.name,
+                        },
+                        filters: describeSearch(usedCriteria, job),
+                        widened: tierIndex > 0,
+                        auto,
+                        found: searched,
+                        strong: 0,
+                        partial: 0,
+                        creditsUsed,
+                        contactFirst: true,
+                        pages,
+                        noContact,
+                        ...extra,
+                    },
+                },
+            }).catch((e) => console.error("Sourcing run not recorded:", e.message));
+        };
 
         const progress = (stage) => {
             if (!streaming) return;
@@ -337,11 +405,11 @@ export const sourceCandidatesForJob = async (req, res) => {
                 let result;
                 try {
                     if (more) {
-                        result = await searchNextPage(paging.continuation, paging.nextStart);
+                        result = await searchNextPage(paging.continuation, paging.nextStart, ctx);
                         paging.nextStart += SEARCH_PAGE_SIZE;
                     } else {
                         tierIndex++;
-                        result = await searchProfiles(tiers[tierIndex], jd);
+                        result = await searchProfiles(tiers[tierIndex], jd, ctx);
                         paging = { continuation: result.continuation, nextStart: 1 + SEARCH_PAGE_SIZE, total: result.total };
                     }
                 } catch (e) {
@@ -378,10 +446,10 @@ export const sourceCandidatesForJob = async (req, res) => {
         // remembered); one with either gets its full profile (1 credit) and is
         // then scored.
         const checkHit = async ({ hit }) => {
-            if (aborted || outOfCredits) return null;
+            if (aborted || outOfCredits || halted) return null;
             let contact;
             try {
-                contact = await lookupContacts(identifierFor(hit));
+                contact = await lookupContacts(identifierFor(hit), ctx);
             } catch (e) {
                 if (isCreditError(e)) outOfCredits = true;
                 else console.error("Sourcing contact lookup failed:", e.message);
@@ -396,13 +464,17 @@ export const sourceCandidatesForJob = async (req, res) => {
                 return null;
             }
             let profile = null;
-            try {
-                const r = await lookupProfile(hit);
-                creditsUsed += r.creditsUsed;
-                profile = r.profile;
-            } catch (e) {
-                if (isCreditError(e)) outOfCredits = true;
-                else console.error("Sourcing lookup failed:", e.message);
+            // A run that ended while this lookup was in flight (page closed,
+            // error, credits gone) doesn't pay for the profile too.
+            if (!aborted && !halted && !outOfCredits) {
+                try {
+                    const r = await lookupProfile(hit, ctx);
+                    creditsUsed += r.creditsUsed;
+                    profile = r.profile;
+                } catch (e) {
+                    if (isCreditError(e)) outOfCredits = true;
+                    else console.error("Sourcing lookup failed:", e.message);
+                }
             }
             // The contact is paid for either way, so a candidate whose full
             // profile couldn't be had is kept and scored on what the search returned.
@@ -415,10 +487,10 @@ export const sourceCandidatesForJob = async (req, res) => {
         };
 
         const checkStored = async ({ doc }) => {
-            if (aborted || outOfCredits) return null;
+            if (aborted || outOfCredits || halted) return null;
             let contact;
             try {
-                contact = await lookupContacts({ linkedin_url: doc.linkedinUrl });
+                contact = await lookupContacts({ linkedin_url: doc.linkedinUrl }, ctx);
             } catch (e) {
                 if (isCreditError(e)) outOfCredits = true;
                 else console.error("Sourcing contact lookup failed:", e.message);
@@ -487,7 +559,9 @@ export const sourceCandidatesForJob = async (req, res) => {
             }
             const batch = source.splice(0, size);
             progress("contacts");
-            const found = (await mapLimit(batch, LOOKUP_CONCURRENCY, source === stored ? checkStored : checkHit)).filter(Boolean);
+            const found = (await mapLimit(batch, LOOKUP_CONCURRENCY, source === stored ? checkStored : checkHit, {
+                onError: () => { halted = true; },
+            })).filter(Boolean);
             if (found.length) {
                 pool.push(...found);
                 progress("scoring");
@@ -509,25 +583,10 @@ export const sourceCandidatesForJob = async (req, res) => {
             .slice(0, target - strong.length);
         const picked = [...strong.map((c) => ({ c, fit: "strong" })), ...below.map((c) => ({ c, fit: "below" }))];
 
-        // Keep a record of the search for the job's Sourcing & outreach page.
-        // Never fails the request: the candidates are what the caller needs.
-        await Job.updateOne({ _id: job._id }, {
-            $push: {
-                sourcingRuns: {
-                    at: new Date(),
-                    filters: describeSearch(usedCriteria, job),
-                    widened: tierIndex > 0,
-                    auto: req.query.auto === "1",
-                    found: searched,
-                    strong: strong.length,
-                    partial: below.length,
-                    creditsUsed,
-                    contactFirst: true,
-                    pages,
-                    noContact,
-                },
-            },
-        }).catch((e) => console.error("Sourcing run not recorded:", e.message));
+        await recordRun(aborted ? "aborted" : outOfCredits ? "out_of_credits" : "completed", {
+            strong: strong.length,
+            partial: below.length,
+        });
 
         if (aborted) return;
         finish(200, {
@@ -557,8 +616,17 @@ export const sourceCandidatesForJob = async (req, res) => {
         });
     } catch (error) {
         console.error("Sourcing error:", error);
-        if (aborted) return;
+        halted = true;
         const insufficient = isCreditError(error);
+        // A server that may not spend refuses before any call, so there is no run to record.
+        const refused = error?.code === SPEND_DISABLED;
+        if (recordRun && !refused) {
+            await recordRun(insufficient ? "out_of_credits" : "failed", {
+                error: String(error?.message || error).slice(0, 300),
+            });
+        }
+        if (aborted) return;
+        if (refused) return finish(503, { success: false, message: error.message });
         finish(insufficient ? 402 : 500, {
             success: false,
             message: insufficient ? "Not enough sourcing credits for this search." : "Failed to search ZepDB",
