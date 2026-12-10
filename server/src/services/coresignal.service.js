@@ -229,10 +229,17 @@ const idsOf = (data) => {
         .filter((n) => Number.isSafeInteger(n) && n > 0);
 };
 
+// On the last page Coresignal still sends x-next-page-after, set to "None";
+// sent back, that is refused ("Invalid value for after parameter").
+const cursorOf = (value) => {
+    const v = String(value ?? "").trim();
+    return v && !/^(none|null|undefined)$/i.test(v) ? v : null;
+};
+
 /**
  * One page of an ES DSL employee search (free): { ids, next, total }. `ids`
- * are best match first; `next` is the cursor for the following page (null on
- * the last one).
+ * are best match first; `next` is the cursor for the following page, null on
+ * the last one (a page shorter than asked for is the last).
  */
 export const searchEmployees = async (query, { after = null, ctx } = {}) => {
     const params = new URLSearchParams({ items_per_page: String(CS_SEARCH_PAGE_SIZE) });
@@ -249,17 +256,24 @@ export const searchEmployees = async (query, { after = null, ctx } = {}) => {
         retryNetwork: true,
     });
     const ids = idsOf(data);
-    const next = headers.get("x-next-page-after");
-    return { ids, next: ids.length && next ? next : null, total: numOrNull(headers.get("x-total-results")), creditsUsed: 0 };
+    const next = ids.length >= CS_SEARCH_PAGE_SIZE ? cursorOf(headers.get("x-next-page-after")) : null;
+    return { ids, next, total: numOrNull(headers.get("x-total-results")), creditsUsed: 0 };
 };
 
-// code 0: found; 1: no such member or no email; 2: not accessible (EEA/UK privacy rules).
+// code 0 / FOUND: found; 1 / NOT_FOUND: no such member or no email; 2 /
+// NOT_ACCESSIBLE: withheld under EEA/UK privacy rules. A found email is HTTP
+// 200; the other two come back as HTTP 400, e.g. {"code":1,"message":"NOT_FOUND","data":null}.
 const EMAIL_FOUND = 0;
 const EMAIL_NOT_FOUND = 1;
 const EMAIL_NOT_ACCESSIBLE = 2;
+const EMAIL_MESSAGES = { FOUND: EMAIL_FOUND, NOT_FOUND: EMAIL_NOT_FOUND, NOT_ACCESSIBLE: EMAIL_NOT_ACCESSIBLE };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const emailCode = (data) => (data && typeof data === "object" && data.code != null ? Number(data.code) : null);
+const emailCode = (data) => {
+    if (!data || typeof data !== "object") return null;
+    if (data.code != null && Number.isFinite(Number(data.code))) return Number(data.code);
+    return EMAIL_MESSAGES[String(data.message || "").toUpperCase()] ?? null;
+};
 const emailOf = (data) => {
     if (emailCode(data) !== EMAIL_FOUND) return "";
     const email = text(data.data?.email);
@@ -270,15 +284,16 @@ const emailOf = (data) => {
  * Email for a Coresignal employee id: { email, phone: null, creditsUsed, none }.
  * 10 credits, charged only when one is found. `none` is true when Coresignal
  * said it has none (or may not share it), so the profile can be skipped on
- * later runs. Only its own answer codes count: a bare 404 is an error, so a
- * wrong URL can't mark every profile as having no email.
+ * later runs. Only its own answer codes count: an error without one (a bare
+ * 404, say) stays an error, so a wrong URL can't mark every profile as having
+ * no email.
  */
 export const lookupEmail = async (memberId, ctx) => {
     const { data } = await call(`${CONTACTS}?member_id=${encodeURIComponent(memberId)}`, {
         op: "contact_lookup",
         ctx,
         paid: true,
-        notFound: (status, d) => status === 404 && [EMAIL_NOT_FOUND, EMAIL_NOT_ACCESSIBLE].includes(emailCode(d)),
+        notFound: (status, d) => status >= 400 && status < 500 && [EMAIL_NOT_FOUND, EMAIL_NOT_ACCESSIBLE].includes(emailCode(d)),
         costOf: (d) => (emailCode(d) === EMAIL_FOUND ? CS_EMAIL_CREDITS : 0),
         describe: (d) => ({ email: Boolean(emailOf(d)) }),
     });
