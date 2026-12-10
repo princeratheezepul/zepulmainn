@@ -83,9 +83,18 @@ const ResumeDataSchema = new mongoose.Schema(
             default: undefined
         },
 
+        // 'vertex' (DataVertex) or 'coresignal' for sourced profiles; see
+        // SOURCED_PROFILE_SOURCES in services/sourcingProviders.js.
         source: {
             type: String,
             default: ''
+        },
+
+        // Coresignal employee id of a profile sourced (or matched) there, so
+        // later searches reuse it instead of paying for it again.
+        coresignalId: {
+            type: Number,
+            default: undefined
         },
 
         // Headline and about text of a sourced profile; it often carries the
@@ -122,6 +131,7 @@ ResumeDataSchema.index({ experienceYears: 1 });
 ResumeDataSchema.index({ role: 1 });
 ResumeDataSchema.index({ name: 1 });
 ResumeDataSchema.index({ linkedinUrl: 1 }, { sparse: true });
+ResumeDataSchema.index({ coresignalId: 1 }, { sparse: true });
 ResumeDataSchema.index({ createdAt: -1 });
 
 const ResumeData = mongoose.model('ResumeData', ResumeDataSchema);

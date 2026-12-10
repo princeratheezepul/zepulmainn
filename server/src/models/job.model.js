@@ -68,8 +68,10 @@ const JobSchema = new mongoose.Schema(
       contactFirst: { type: Boolean, default: false },
       pages: { type: Number, default: 0 },        // search pages fetched
       noContact: { type: Number, default: 0 },    // skipped: no email or phone found
-      // Links the run to its DataVertex calls in the credit log (VertexUsage.runId).
+      // Links the run to its calls in the credit log (VertexUsage.runId).
       runId: String,
+      // Who sourced it. Runs recorded before Coresignal was added have none: DataVertex.
+      provider: { type: String, enum: ['vertex', 'coresignal'] },
       startedAt: Date,
       // completed | aborted (the page was closed) | out_of_credits | failed.
       // Runs recorded before this field existed were all completed or aborted.

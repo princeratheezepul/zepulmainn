@@ -6,7 +6,8 @@ import { Job } from "../models/job.model.js";
 import { canAccessResume } from "../utils/resourceAccess.js";
 import { requestRoleConfirmation } from "./resume.controller.js";
 import { lookupPhone } from "../services/vertex.service.js";
-import { actorOf, SPEND_DISABLED } from "../services/vertexUsage.service.js";
+import { actorOf, vertexKey, SPEND_DISABLED } from "../services/vertexUsage.service.js";
+import { SOURCED_PROFILE_SOURCES } from "../services/sourcingProviders.js";
 import { buildMailer } from "../services/email.service.js";
 
 /**
@@ -65,7 +66,8 @@ export const outreachCandidates = async (req, res) => {
 };
 
 // @desc   Phone number of a shortlisted candidate. Uses the number on file, or
-//         looks the profile up on DataVertex for ZepDB candidates who have none.
+//         looks the profile up on DataVertex for ZepDB candidates who have none
+//         (whichever provider sourced them: Coresignal has no phone numbers).
 // @route  POST /api/manager/resumes/:resumeId/reveal-phone
 export const revealPhone = async (req, res) => {
   try {
@@ -91,7 +93,8 @@ export const revealPhone = async (req, res) => {
       return reply(profile.phone, profile.countryCode || "91", "zepdb");
     }
 
-    if (!profile?.linkedinUrl) return reply(null, null, "none");
+    // No DataVertex key on this server: there is nowhere to look a phone up.
+    if (!profile?.linkedinUrl || !vertexKey().key) return reply(null, null, "none");
 
     // Phone reveal: 6 credits, charged only when a number is found. Logged to
     // the DataVertex credit log against this candidate, job and manager.
@@ -253,8 +256,8 @@ export const exportSourcedContacts = async (req, res) => {
       .select("name title email phone countryCode resumeDataId createdAt")
       .sort({ createdAt: -1 })
       .lean();
-    // Profiles that came from sourcing (DataVertex), not from the uploaded-resume pool.
-    const profiles = await ResumeData.find({ _id: { $in: resumes.map((r) => r.resumeDataId) }, source: "vertex" })
+    // Profiles that came from sourcing (DataVertex or Coresignal), not from the uploaded-resume pool.
+    const profiles = await ResumeData.find({ _id: { $in: resumes.map((r) => r.resumeDataId) }, source: { $in: SOURCED_PROFILE_SOURCES } })
       .select("name role emailId phone countryCode linkedinUrl")
       .lean();
     const profileById = new Map(profiles.map((p) => [String(p._id), p]));
