@@ -1,6 +1,6 @@
 import { loginUser, logoutUser, registerUser, forgotpassword, resetpassword, changeEmail, changeEmailRequest, createJobm, getAllJobsm, updateJobm, assignedJobm, getManagerInfo, updatePassword, getManagerProfile, updateManagerProfile, createManagerByAdmin, validateSetPassword, setPassword, searchRecruitersByManager, refreshAccessToken, getMarketplaceMetrics, createMarketplaceCompany, getMarketplaceCompanies, getMarketplaceCompanyById, createMarketplaceJob, getMarketplaceJobsByCompany, getMarketplaceJobRoles, getMarketplaceJobById, getMarketplaceUserById, getManagerMarketplaceCandidates, getManagerMarketplaceResume, getAllMarketplaceJobs, createProRecruiterCompany, createLicensePartner, getLicensePartners } from '../controllers/manager.controller.js';
 import { jobChat } from '../controllers/jobChat.controller.js';
-import { getSourcingEstimate, sourceCandidatesForJob } from '../controllers/vertex.controller.js';
+import { getSourcingEstimate, sourceCandidatesForJob } from '../controllers/sourcing.controller.js';
 import { scoreCandidateForJob } from '../controllers/zepdb.controller.js';
 import { Job } from '../models/job.model.js';
 import { createJobFromJD } from '../controllers/jobFromJD.controller.js';

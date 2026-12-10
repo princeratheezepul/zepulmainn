@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { intakePromptContext } from "../utils/jobIntake.js";
-import { poolIdFor } from "./vertex.controller.js";
+import { poolIdFor } from "./sourcing.controller.js";
+import { isSourcedProfile } from "../services/sourcingProviders.js";
 import ResumeData from "../models/resumeData.model.js";
 import Scorecard from "../models/scorecard.model.js";
 import Resume from "../models/resume.model.js";
@@ -516,7 +517,7 @@ export const zepDBAnalysisFor = async (candidate, job, { relevance } = {}) => {
   const analysis = await generateZepDBAnalysis(candidate, job);
   // Sourced profiles are brief, so the model under-scores them; blend in the
   // job-fit relevance (titles, skills, experience) as a floor, never a cut.
-  if (candidate.source === 'vertex' && Number.isFinite(relevance)) {
+  if (isSourcedProfile(candidate.source) && Number.isFinite(relevance)) {
     const blended = Math.round((Number(analysis.ats_score) + relevance) / 2);
     analysis.ats_score = Math.min(95, Math.max(Number(analysis.ats_score) || 0, blended));
   }
@@ -533,7 +534,7 @@ const generateZepDBAnalysis = async (candidate, job) => {
     role: candidate.role,
     experienceYears: candidate.experienceYears,
     // Older sourced profiles kept their headline/about only in searchableText.
-    ...((candidate.summary || candidate.source === 'vertex')
+    ...((candidate.summary || isSourcedProfile(candidate.source))
       ? { profileSummary: (candidate.summary || candidate.searchableText || '').slice(0, 1500) } : {}),
     skills: candidate.skills?.points || [],
     experience: (candidate.experience || []).map(e => ({
@@ -592,7 +593,7 @@ Rules:
 - Evidence includes profileSummary, the skills list, and job titles/companies/tenure, not only bullet points. Sourced profiles often have short job entries: a skill clearly implied by a held role (e.g. "Account Executive" for 3 years implies full-cycle sales and closing; "Sales Development Representative" implies outbound prospecting) counts as moderate evidence (40-70). Reserve 0-15 for skills with no direct or role-implied evidence.
 - ats_score: Holistic score — skill match, experience depth, project relevance. Conservative: 80+ only for strong matches.
 - Weighting when an employer brief is given: must-have skills count most, then domain experience, then seniority fit, then nice-to-have skills. Missing a must-have should pull the score down clearly.
-- All text fields must contain meaningful content, not placeholders.${candidate.source === 'vertex' ? `
+- All text fields must contain meaningful content, not placeholders.${isSourcedProfile(candidate.source) ? `
 - This candidate comes from a professional profile (LinkedIn-style), not a resume. Profiles are brief by nature: do NOT penalize missing bullet points, projects, achievements, metrics or formatting. Judge on title trajectory, employers, tenure, listed skills and profileSummary.
 - Calibration for profiles: current or recent title matching the role with experience in range → ats_score 70-85; add up to 10 more when skills/summary show the must-haves. Go below 60 only for a clear role mismatch, an experience gap, or a stated deal-breaker.
 - skillScores for profiles: a skill implied by a role they held for 1+ years scores 60-80; explicitly listed or described scores 80-95.` : ''}`;

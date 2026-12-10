@@ -4,7 +4,9 @@
  * the live balance from DataVertex (GET /account, which is free).
  *
  * Every endpoint takes the same filters: from, to (ISO dates; no `from` means
- * all time), tz (IANA zone for day buckets), env, feature, userId, jobId.
+ * all time), tz (IANA zone for day buckets), env, feature, userId, jobId, and
+ * provider: DataVertex unless provider=coresignal, so DataVertex figures never
+ * include Coresignal spend.
  */
 import mongoose from "mongoose";
 import { VertexUsage, VertexBalance } from "../models/vertexUsage.model.js";
@@ -22,7 +24,15 @@ import {
     EMAIL_CREDITS,
     PHONE_CREDITS,
 } from "../services/vertex.service.js";
-import { vertexKey, keyFingerprint, runtimeEnv, runtimeHost, spendAllowed } from "../services/vertexUsage.service.js";
+import { providerKey, keyFingerprint, runtimeEnv, runtimeHost, spendAllowed } from "../services/vertexUsage.service.js";
+import {
+    getAccount as getCoresignalAccount,
+    CS_RUN_CREDIT_BUDGET,
+    CS_MAX_PAGES,
+    CS_PROFILE_CREDITS,
+    CS_EMAIL_CREDITS,
+} from "../services/coresignal.service.js";
+import { SOURCE_LIMIT } from "../services/sourcingMatch.js";
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -64,11 +74,16 @@ export const zoneOf = (tz) => {
     }
 };
 
+/** Whose credits a request is about: DataVertex unless it asks for Coresignal. */
+export const providerOf = (q = {}) => (q.provider === "coresignal" ? "coresignal" : "vertex");
+// Rows logged before providers were tracked have none: they're DataVertex's.
+export const providerMatch = (provider) => (provider === "coresignal" ? "coresignal" : { $ne: "coresignal" });
+
 /** The credit-log $match for a request's filters, and its range. */
 export const usageFilter = (q = {}) => {
     const to = validDate(q.to) || new Date();
     const from = validDate(q.from);
-    const match = { at: from ? { $gte: from, $lte: to } : { $lte: to } };
+    const match = { at: from ? { $gte: from, $lte: to } : { $lte: to }, provider: providerMatch(providerOf(q)) };
     if (q.env) match.env = String(q.env);
     if (FEATURES.includes(q.feature)) match.feature = q.feature;
     const userId = objectId(q.userId);
@@ -268,14 +283,17 @@ const jobsById = async (ids) => {
 export const getVertexOverview = async (req, res) => {
     try {
         const { match, from: fromQuery, to, zone } = usageFilter(req.query);
-        const { key, keyVar } = vertexKey();
+        const provider = providerOf(req.query);
+        const { key, keyVar } = providerKey(provider);
         const keyId = keyFingerprint(key);
 
         // The live balance first: reading it also stores the reconciliation baseline.
         let account = null;
         let accountError = null;
         try {
-            account = await getAccount({ timeoutMs: 8000 });
+            account = provider === "coresignal"
+                ? await getCoresignalAccount({ timeoutMs: 8000, fresh: true })
+                : await getAccount({ timeoutMs: 8000 });
         } catch (e) {
             accountError = e.message;
         }
@@ -458,19 +476,34 @@ export const getVertexOverview = async (req, res) => {
                     ? { ...account, used: Number.isFinite(account.purchased) ? account.purchased - account.remaining : null }
                     : { error: accountError },
                 reconciliation: reconcile,
-                config: {
-                    env: runtimeEnv(),
-                    host: runtimeHost(),
-                    keyVar,
-                    keyId,
-                    // Both names set: the second is ignored, which is easy to miss.
-                    unusedKeyVar: process.env.VERTEX_API_KEY && process.env.DATAVERTEX_API_KEY ? "DATAVERTEX_API_KEY" : null,
-                    spendAllowed: spendAllowed(),
-                    runBudget: VERTEX_RUN_CREDIT_BUDGET,
-                    candidateTarget: VERTEX_SOURCE_LIMIT,
-                    maxPages: VERTEX_MAX_PAGES,
-                    prices: { search: SEARCH_CREDITS, page: PAGE_CREDITS, profile: LOOKUP_CREDITS, email: EMAIL_CREDITS, phone: PHONE_CREDITS },
-                },
+                config: provider === "coresignal"
+                    ? {
+                        provider,
+                        env: runtimeEnv(),
+                        host: runtimeHost(),
+                        keyVar,
+                        keyId,
+                        unusedKeyVar: null,
+                        spendAllowed: spendAllowed(),
+                        runBudget: CS_RUN_CREDIT_BUDGET,
+                        candidateTarget: SOURCE_LIMIT,
+                        maxPages: CS_MAX_PAGES,
+                        prices: { search: 0, page: 0, profile: CS_PROFILE_CREDITS, email: CS_EMAIL_CREDITS, phone: 0 },
+                    }
+                    : {
+                        provider,
+                        env: runtimeEnv(),
+                        host: runtimeHost(),
+                        keyVar,
+                        keyId,
+                        // Both names set: the second is ignored, which is easy to miss.
+                        unusedKeyVar: process.env.VERTEX_API_KEY && process.env.DATAVERTEX_API_KEY ? "DATAVERTEX_API_KEY" : null,
+                        spendAllowed: spendAllowed(),
+                        runBudget: VERTEX_RUN_CREDIT_BUDGET,
+                        candidateTarget: VERTEX_SOURCE_LIMIT,
+                        maxPages: VERTEX_MAX_PAGES,
+                        prices: { search: SEARCH_CREDITS, page: PAGE_CREDITS, profile: LOOKUP_CREDITS, email: EMAIL_CREDITS, phone: PHONE_CREDITS },
+                    },
                 totals: {
                     credits: totals.credits || 0,
                     calls: totals.calls || 0,
