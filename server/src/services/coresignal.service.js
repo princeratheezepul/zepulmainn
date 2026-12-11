@@ -312,6 +312,16 @@ export const lookupEmail = async (memberId, ctx) => {
 };
 
 /** The Core employee record for an id (10 credits): { profile, creditsUsed }. */
+// Said once per server start: a bought profile with no LinkedIn link means the
+// record's shape differs from what linkedinUrlOf reads.
+let warnedNoLink = false;
+const warnIfNoLink = (profile) => {
+    if (warnedNoLink || !profile || linkedinUrlOf(profile)) return;
+    warnedNoLink = true;
+    const keys = Object.keys(profile);
+    console.warn(`Coresignal profile ${profile.id} has no LinkedIn link we can read; URL-like fields: ${keys.filter((k) => /url|network|linkedin|shorthand|profile/i.test(k)).join(", ") || "none"}; all fields: ${keys.join(", ")}`);
+};
+
 export const collectProfile = async (id, ctx) => {
     const isRecord = (d) => Boolean(d && typeof d === "object" && !Array.isArray(d) && (d.id || d.full_name));
     const { data } = await call(`${EMPLOYEE}/collect/${encodeURIComponent(id)}?bundle=core_employee_data`, {
@@ -322,6 +332,7 @@ export const collectProfile = async (id, ctx) => {
         costOf: (d) => (isRecord(d) ? CS_PROFILE_CREDITS : 0),
         describe: (d) => ({ profile: isRecord(d) }),
     });
+    if (isRecord(data)) warnIfNoLink(data);
     return { profile: isRecord(data) ? data : null, creditsUsed: isRecord(data) ? CS_PROFILE_CREDITS : 0 };
 };
 
@@ -351,6 +362,29 @@ const dateRange = (e) => {
 const yearsFromHistory = (entries) => {
     const starts = entries.map((e) => Number(e.date_from_year)).filter((y) => y > 1950);
     return starts.length ? Math.max(0, new Date().getFullYear() - Math.min(...starts)) : 0;
+};
+
+// The profile link. The docs name professional_network_url; records also carry
+// an undocumented linkedin_url, and the profile's shorthand name (the part
+// after /in/), from which the link can be rebuilt. Searches show all of these
+// filled on every profile.
+const LINKEDIN_HOST = /(^|\.)linkedin\.com$/i;
+const SLUG = /^[A-Za-z0-9%_.-]{2,100}$/;
+export const linkedinUrlOf = (p) => {
+    for (const value of [p?.professional_network_url, p?.linkedin_url, p?.profile_url]) {
+        const v = text(value);
+        if (!v) continue;
+        try {
+            const url = new URL(/^https?:\/\//i.test(v) ? v : `https://${v.replace(/^\/+/, "")}`);
+            if (LINKEDIN_HOST.test(url.hostname) && url.pathname.length > 1) return url.href;
+        } catch {
+            // not a web address; may be a bare shorthand name, below
+        }
+        if (SLUG.test(v)) return `https://www.linkedin.com/in/${v}`;
+    }
+    const names = Array.isArray(p?.professional_network_shorthand_names) ? p.professional_network_shorthand_names : [];
+    const slug = [p?.professional_network_canonical_shorthand_name, ...names].map(text).find((v) => SLUG.test(v));
+    return slug ? `https://www.linkedin.com/in/${slug}` : "";
 };
 
 /** The current employer on a Core record (active role first, else the top one). */
@@ -395,7 +429,7 @@ export const profileToResumeData = (p) => {
         searchableText: clip([p.headline, p.summary, p.location_full, ...skills].map(text).filter(Boolean).join(" "), 4000),
         achievements: { points: achievements },
         projects,
-        linkedinUrl: text(p.professional_network_url) || undefined,
+        linkedinUrl: linkedinUrlOf(p) || undefined,
         summary: clip([p.headline, p.summary].map(text).filter(Boolean).join("\n"), 2000),
         source: "coresignal",
         ...(Number.isSafeInteger(id) && id > 0 ? { coresignalId: id } : {}),
